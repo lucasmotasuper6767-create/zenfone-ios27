@@ -294,3 +294,24 @@ diff --git a/pexpert/pexpert/arm64/A5XELTE.h b/pexpert/pexpert/arm64/A5XELTE.h
  
  /*
   * xnu-11215: <pexpert/arm64/apple_arm64_cpu.h> is included unconditionally by
+diff --git a/bsd/dev/herolte_wifi.c b/bsd/dev/herolte_wifi.c
+--- a/bsd/dev/herolte_wifi.c
++++ b/bsd/dev/herolte_wifi.c
+@@ -6,6 +6,7 @@
+  *
+  * The firmware, the NVRAM and the CLM are the phone's own, from VENDOR, in the drop zone: they are not in this repository.
+  */
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
+ #include <stdarg.h>
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -2135,6 +2136,7 @@ herolte_wifi_files_ready(void)
+ 	if (rootvnode == NULLVP || vnode_lookup("/private/var/herolte/wifi/fw.bin", 0, &vp, vfs_context_kernel()) != 0) {
+ 		return false;
+ 	}
+ 	vnode_put(vp);
+ 	return true;
+-}
+\ No newline at end of file
++}
++#endif /* ARM64_BOARD_CONFIG_HEROLTE */
