@@ -559,6 +559,15 @@ diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.c
  /* bsd/dev/herolte_battery.c: MAX77854 fuel gauge, read-only. */
  extern "C" int herolte_fg_init(void);
  extern "C" int herolte_fg_read(unsigned *percent, unsigned *mv, int *ma,
+@@ -248,7 +251,7 @@
+ 	}
+ }
+ 
+-#if !defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if !defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
+ /* Keep the proven single-byte observer command. Read two matching whole
+  * words to reject most torn ADC samples without writing the QG HOLD bit.
+  * This is a bounded consistency check, not a hardware snapshot guarantee. */
 @@ -293,7 +296,59 @@
  }
  #endif
