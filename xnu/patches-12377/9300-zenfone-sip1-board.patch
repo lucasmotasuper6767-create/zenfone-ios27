@@ -188,7 +188,7 @@ diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
  MACHINE_FLAGS_ARM64_A5XELTE = -DARM64_BOARD_CONFIG_A5XELTE            -mcpu=cortex-a53 -march=armv8-a+crypto
  # Galaxy S7 (Exynos 8890) boots on a Cortex-A53 and reuses the A5XELTE port.
  MACHINE_FLAGS_ARM64_HEROLTE = -DARM64_BOARD_CONFIG_A5XELTE -DARM64_BOARD_CONFIG_HEROLTE -mcpu=cortex-a53 -march=armv8-a+crypto
-+MACHINE_FLAGS_ARM64_ZENFONE_SIP1 = -DARM64_BOARD_CONFIG_A5XELTE -DARM64_BOARD_CONFIG_ZENFONE_SIP1 -mcpu=cortex-a53 -march=armv8-a+crypto
++MACHINE_FLAGS_ARM64_ZENFONE_SIP1 = -DARM64_BOARD_CONFIG_A5XELTE -DARM64_BOARD_CONFIG_ZENFONE_SIP1 -mcpu=cortex-a53 -march=armv8-a+crypto -Wno-reserved-identifier
  
  
  #

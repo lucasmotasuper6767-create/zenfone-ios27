@@ -14,7 +14,7 @@ on:
         default: ZENFONE_SIP1
       keep_going:
         description: make -k (collect all compile errors in one run)
-        default: "true"
+        default: "false"
       runner:
         description: GitHub runner image (empty = macos-26 for 26.x, macos-15-intel otherwise)
         default: ""
@@ -134,51 +134,24 @@ jobs:
       - name: Build
         working-directory: dxb
         env:
-          # keep going after errors so one run reports every compile failure
-          MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
+          # Fail fast by default; pass keep_going=true to use make -k
+          MAKEFLAGS: ${{ inputs.keep_going == 'true' && '-k' || '' }}
         run: |
           set -o pipefail
-          bash build.sh 2>&1 | tee ../build.log
+          bash build.sh 2>&1 | tee ../build.log | grep -v --line-buffered '\[-Wreserved-identifier\]' || true
+          test -f fakeroot/System/Library/Kernels/kernel.$(echo "$KERNEL_CONFIG" | tr A-Z a-z).$(echo "$MACHINE_CONFIG" | tr A-Z a-z)
 
-      # Logs need a GitHub sign-in to read; check-run annotations are public.
-      # Publish the first errors and the log tail so failures can be read
-      # through the API (repos/.../check-runs/<job>/annotations).
       - name: Report build errors as annotations
         if: always()
         run: |
           test -f build.log || exit 0
           kernel="dxb/fakeroot/System/Library/Kernels/kernel.$(echo "$KERNEL_CONFIG" | tr A-Z a-z).$(echo "$MACHINE_CONFIG" | tr A-Z a-z)"
           if [ -f "$kernel" ]; then echo "kernel built: $kernel"; exit 0; fi
-          python3 - build.log <<'PY'
-          import collections, re, sys
-          ansi = re.compile(r'\x1b\[[0-9;]*m')
-          pat = re.compile(r'(error:|fatal error|Error \d|\*\*\* |FAILED|No such file|panic|❌)', re.I)
-          cc = re.compile(r'(:\d+:\d+: (fatal )?error:|^ld: (?!warning)|Undefined symbols|clang: error|^make.*Error)')
-          file_err = re.compile(r'([^\s:]+\.(?:c|cpp|h|s|S)):(\d+):\d+: (?:fatal )?error: (.*)')
-          hits, seen_hits = [], set()
-          seen_err, allerr = set(), []
-          tail_buf = collections.deque(maxlen=60)
-          with open(sys.argv[1], errors='replace') as f:
-              for raw in f:
-                  l = ansi.sub('', raw.rstrip('\r\n'))
-                  tail_buf.append(l[:300])
-                  if len(hits) < 20 and cc.search(l) and l not in seen_hits:
-                      seen_hits.add(l)
-                      hits.append(l)
-                  elif len(hits) < 20 and pat.search(l) and l not in seen_hits and 'Skipping patch' not in l and 'already exists in working directory' not in l and 'patch does not apply' not in l:
-                      seen_hits.add(l)
-                      hits.append(l)
-                  m = file_err.search(l)
-                  if m and (m.group(1), m.group(3)) not in seen_err:
-                      seen_err.add((m.group(1), m.group(3)))
-                      allerr.append(f'{m.group(1).split("/dxb/xnu/")[-1]}:{m.group(2)}: {m.group(3)[:200]}')
-          esc = lambda s: s.replace('%', '%25').replace('\r', '').replace('\n', '%0A')
-          for l in hits[:8]:
-              print('::error title=build::' + esc(l[:900]))
-          if allerr:
-              print('::error title=all compile errors (' + str(len(allerr)) + ')::' + esc('\n'.join(allerr)[:30000]))
-          print('::error title=build log tail::' + esc('\n'.join(tail_buf)[-30000:]))
-          PY
+          grep -E '(:[0-9]+:[0-9]+: (fatal )?error:|^ld: |Undefined symbols|clang: error|^make.*Error|Hunk #[0-9]+ FAILED|patch does not apply)' build.log | head -n 30 | while IFS= read -r line; do
+            echo "::error title=build::${line:0:900}"
+          done
+          echo "=== BUILD LOG TAIL ==="
+          tail -n 60 build.log
           exit 1
 
       - name: Collect
