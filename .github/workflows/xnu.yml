@@ -49,7 +49,7 @@ jobs:
       fail-fast: false
       matrix:
         # 26.x (xnu-12377): macos-26 with Xcode 26.1, as Bergamota and dxb's own CI build 26.5
-        runner: ${{ fromJSON(inputs.runner && format('["{0}"]', inputs.runner) || '["macos-26"]') }}
+        runner: ${{ fromJSON(inputs.runner && format('["{0}"]', inputs.runner) || '["macos-15-intel"]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:

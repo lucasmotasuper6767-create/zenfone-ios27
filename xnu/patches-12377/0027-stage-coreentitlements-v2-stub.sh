@@ -7,7 +7,7 @@
 # When the real headers are present (KDK build) this script does nothing.
 set -euo pipefail
 
-case "${MACHINE_CONFIG:-}" in SWEET|A5XELTE|HEROLTE) ;; *) exit 0 ;; esac
+case "${MACHINE_CONFIG:-}" in SWEET|A5XELTE|HEROLTE|ZENFONE_SIP1) ;; *) exit 0 ;; esac
 [[ -f libkern/libkern/amfi/amfi.h ]] || exit 1
 v2=EXTERNAL_HEADERS/CoreEntitlements/V2
 if [[ -f "$v2/API.h" && -f "$v2/Kernel.h" ]]; then

@@ -2,7 +2,7 @@
 # dxb runs patches/*.sh from the XNU source root before applying *.patch.
 set -euo pipefail
 
-case "${MACHINE_CONFIG:-}" in SWEET|A5XELTE|HEROLTE) ;; *) exit 0 ;; esac
+case "${MACHINE_CONFIG:-}" in SWEET|A5XELTE|HEROLTE|ZENFONE_SIP1) ;; *) exit 0 ;; esac
 [[ "${MACOS_VERSION:-}" == 26.* ]] || {
     echo 'SWEET libpthread integration requires xnu-12377 (macOS 26.x)' >&2
     exit 1
