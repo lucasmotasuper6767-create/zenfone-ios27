@@ -267,7 +267,7 @@ diff --git a/pexpert/pexpert/arm64/A5XELTE.h b/pexpert/pexpert/arm64/A5XELTE.h
  /* Galaxy S7 SM-G930F: S-Boot leaves DECON_F scanning out this buffer. */
  #define HEROLTE                       1
  /* Logical 0..3: Cortex-A53 "Apollo" MPIDR 0x100..0x103 (boot cluster);
-@@ -53,4 +65,11 @@
+@@ -53,6 +65,11 @@
  /* Exynos7580 has a GICv2 distributor and CPU interface, not GICv3. */
  #define HAS_GIC_V3                    0
 +#if defined(ZENFONE_SIP1)
@@ -277,5 +277,5 @@ diff --git a/pexpert/pexpert/arm64/A5XELTE.h b/pexpert/pexpert/arm64/A5XELTE.h
  #define A5XELTE_VTIMER_INTID         27
 +#endif
  
-+/*
-+ * xnu-11215: <pexpert/arm64/apple_arm64_cpu.h> is included unconditionally by
+ /*
+  * xnu-11215: <pexpert/arm64/apple_arm64_cpu.h> is included unconditionally by
