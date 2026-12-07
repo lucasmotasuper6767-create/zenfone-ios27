@@ -1,0 +1,685 @@
+diff --git a/bsd/dev/zenfone_power.h b/bsd/dev/zenfone_power.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/zenfone_power.h
+@@ -0,0 +1,66 @@
++/* ASUS PM8953 Power input. Register layout from kernel_a001d spmi-pmic-arb.c
++ * and qpnp-power-on.c; live DTB/dmesg confirm arbiter v2, EE0, SID0 PON0x800.
++ * Only observer EXT_READL of RT_STS0x810. No PMIC writes/reset/IRQ changes. */
++extern void sweet_hid_key(int key, int down);
++static vm_offset_t zen_power_observer;
++static int zen_power_chan;
++static uint32_t zen_power_read32(vm_offset_t base,unsigned off) {
++ return *(volatile uint32_t *)(base+off);
++}
++static int zen_power_sample(void) {
++ if(!zen_power_observer) return -1;
++ /* Opcode1=EXT_READL; low address0x10; byte-count-minus-one0. SID/APID
++  * are selected by the uniquely discovered observer channel, EE0. */
++ *(volatile uint32_t *)zen_power_observer=(1u<<27)|(0x10u<<4);
++ __asm__ volatile("dsb sy" ::: "memory");
++ for(unsigned i=0;i<100;i++) {
++  uint32_t status=zen_power_read32(zen_power_observer,8);
++  if(status&1) {
++   if(status&14) return -1;
++   return (int)(zen_power_read32(zen_power_observer,0x18)&1u);
++  }
++  delay(1);
++ }
++ return -1;
++}
++static int zen_power_find_channel(vm_offset_t core) {
++ if(!core || zen_power_read32(core,0)!=0x20010000u) return -1;
++ int found=-1;
++ for(unsigned i=0;i<128;i++) {
++  uint32_t v=zen_power_read32(core,0x800+4*i);
++  if(v && ((v>>8)&0xfff)==8) {
++   if(found>=0) return -1;
++   found=(int)i;
++  }
++ }
++ return found;
++}
++static void zen_power_thread(__unused void *arg,__unused wait_result_t result) {
++ vm_offset_t core=ml_io_map(0x0200f000,0x1000);
++ int channel=zen_power_find_channel(core);
++ if(channel<0) {printf("POWER: STOP unsupported arbiter or ambiguous PON channel\n");goto done;}
++ zen_power_observer=ml_io_map(0x02c00000UL+0x8000UL*(unsigned)channel,0x1000);
++ if(!zen_power_observer) {printf("POWER: STOP observer mapping\n");goto done;}
++ int last=zen_power_sample(),candidate=last;unsigned stable=0;
++ if(last<0) {printf("POWER: STOP initial PON read\n");goto done;}
++ printf("POWER: PM8953 PON read-only observer channel=%d; polling HID side button\n",channel);
++ for(;;) {
++  in_sleep(&zen_power_chan,50);
++  int value=zen_power_sample();
++  if(value<0) continue;
++  if(value!=candidate) {candidate=value;stable=1;continue;}
++  if(stable<2) stable++;
++  if(stable>=2 && candidate!=last) {
++   last=candidate; sweet_hid_key(0,last);
++   printf("POWER: HID %s\n",last?"down":"up");
++  }
++ }
++ if(last>0) sweet_hid_key(0,0);
++done:
++ (void)thread_terminate(current_thread());
++}
++static void zen_power_start(void) {
++ thread_t t;
++ if(kernel_thread_start(zen_power_thread,NULL,&t)==KERN_SUCCESS) thread_deallocate(t);
++ else printf("POWER: STOP worker creation\n");
++}
+diff --git a/bsd/dev/zenfone_touch.c b/bsd/dev/zenfone_touch.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/zenfone_touch.c
+@@ -0,0 +1,389 @@
++/* ASUS A001D FT8719. QUP3 transport adapted from ios-vince input patch 0099,
++ * arabaci0711-ux, commit 401873c2. See docs/CREDITS.md. Stock A001D FT8719
++ * report format and pinctrl are used. No firmware update or panel rail writes. */
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++void zenfone_touch_start(void);
++#define TLMM_PA         0x01000000u
++#define TLMM_SIZE       0x56000u
++#define GPIO_CTL(n)     ((uint32_t)(n) * 0x1000u)
++#define GPIO_IO(n)      (GPIO_CTL(n) + 4u)
++#define GPIO_SDA        10
++#define GPIO_SCL        11
++#define GPIO_RST        64
++#define GPIO_ATTN       65
++
++
++#define GCC_QUP3_PA     0x01804000u     /* blsp1_qup3_i2c_apps: RCG CMD +0, CFG +4, CBCR +0x20 */
++#define QUP3_PA         0x078b7000u
++
++#define QUP_CONFIG      0x000u
++#define QUP_STATE       0x004u
++#define QUP_IO_MODE     0x008u
++#define QUP_SW_RESET    0x00cu
++#define QUP_OPERATIONAL 0x018u
++#define QUP_ERROR_FLAGS 0x01cu
++#define QUP_HW_VERSION  0x030u
++#define QUP_MX_OUT_CNT  0x100u
++#define QUP_OUT_FIFO    0x110u
++#define QUP_MX_WR_CNT   0x150u
++#define QUP_MX_IN_CNT   0x200u
++#define QUP_MX_RD_CNT   0x208u
++#define QUP_IN_FIFO     0x218u
++#define QUP_CLK_CTL     0x400u
++#define QUP_I2C_STATUS  0x404u
++
++#define ST_RESET        0u
++#define ST_RUN          1u
++#define ST_PAUSE        3u
++#define ST_MASK         3u
++#define ST_VALID        (1u << 2)
++#define ST_MAST_GEN     (1u << 4)
++#define OP_OUT_NOT_EMPTY (1u << 4)
++#define OP_IN_NOT_EMPTY (1u << 5)
++#define OP_OUT_SVC      (1u << 8)
++#define OP_IN_SVC       (1u << 9)
++#define OP_MX_OUT_DONE  (1u << 10)
++#define CFG_NO_INPUT    (1u << 7)
++#define CFG_I2C         ((2u << 8) | 15u)       /* I2C mini core, 16-bit entries */
++#define IO_REPACK       0xc000u
++#define I2C_ERR_MASK    0x38000fcu
++#define I2C_NACK        (1u << 3)
++#define I2C_BUS_ACTIVE  (1u << 8)
++#define QUP_ERR_MASK    0x7cu
++#define TAG_START       0x100u
++#define TAG_DATA        0x200u
++#define TAG_STOP        0x300u
++#define TAG_REC         0x400u
++#define CLK_CTL_400K    0xe031cu                /* 19.2 MHz XO, Linux's fast-mode divider */
++#define CLK_CTL_100K    0x35du                  /* what the shim proved */
++
++#define FTS_ADDR 0x38
++#define FTS_CONTACTS 10
++#define FTS_REPORT_BYTES (3 + 6 * FTS_CONTACTS)
++static vm_offset_t tlmm, gcc, qup;
++static uint32_t qup_in_fifo, qup_out_fifo, qup_clk_ctl = CLK_CTL_400K;
++static int touch_chan;
++static uint32_t
++in_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++in_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static void
++in_sleep(int *chan, unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static int
++qup_poll(uint32_t want, uint32_t mask)
++{
++	for (int i = 0; i < 1000; i++) {
++		uint32_t s = in_rd(qup, QUP_STATE);
++		if ((s & ST_VALID) && (s & mask) == want) {
++			return 0;
++		}
++		delay(1);
++	}
++	return -1;
++}
++
++static int
++qup_set_state(uint32_t st)
++{
++	if (qup_poll(0, 0)) {
++		return -1;
++	}
++	in_wr(qup, QUP_STATE, st);
++	return qup_poll(st, ST_MASK);
++}
++
++/* -2 NACK, -3 other bus/QUP error (cleared, QUP left in reset) */
++static int
++qup_check_err(void)
++{
++	uint32_t be = in_rd(qup, QUP_I2C_STATUS) & I2C_ERR_MASK;
++	uint32_t qe = in_rd(qup, QUP_ERROR_FLAGS) & QUP_ERR_MASK;
++	if (!be && !qe) {
++		return 0;
++	}
++	if (qe) {
++		in_wr(qup, QUP_ERROR_FLAGS, qe);
++	}
++	if (be) {
++		in_wr(qup, QUP_I2C_STATUS, be);
++	}
++	in_wr(qup, QUP_STATE, ST_RESET);
++	return (be & I2C_NACK) ? -2 : -3;
++}
++
++/* One START..STOP message: write n bytes of tx, or read n bytes into rx. -4 timeout, -5 too long. */
++static int
++qup_msg(int rd, const uint8_t *tx, uint8_t *rx, uint32_t n)
++{
++	uint32_t addr8 = (FTS_ADDR << 1) | (rd ? 1u : 0u);
++	uint32_t ntx = rd ? 4 : n + 1;
++	uint32_t cfg = CFG_I2C, got = 0;
++	int r;
++
++	bool block = rd && n >= qup_in_fifo;
++	if (!n || n > FTS_REPORT_BYTES || (!rd && ntx > qup_out_fifo)) {
++		return -5;
++	}
++	in_wr(qup, QUP_SW_RESET, 1);
++	if (qup_poll(ST_RESET, ST_MASK)) {
++		return -1;
++	}
++	in_wr(qup, QUP_CONFIG, CFG_I2C);
++	if (qup_poll(ST_MAST_GEN, ST_MAST_GEN)) {
++		return -1;
++	}
++	in_wr(qup, QUP_MX_OUT_CNT, 0);
++	in_wr(qup, QUP_MX_WR_CNT, ntx);
++	if (rd) {
++		in_wr(qup, QUP_MX_IN_CNT, block ? n : 0);
++		in_wr(qup, QUP_MX_RD_CNT, block ? 0 : n);
++	} else {
++		cfg |= CFG_NO_INPUT;
++	}
++	in_wr(qup, QUP_CONFIG, cfg);
++	in_wr(qup, QUP_IO_MODE, IO_REPACK | (block ? (1u << 12) : 0));
++	if (qup_set_state(ST_RUN)) {
++		return -1;
++	}
++	in_wr(qup, QUP_CLK_CTL, qup_clk_ctl);
++	if (qup_set_state(ST_PAUSE)) {
++		return -1;
++	}
++	if (rd) {
++		in_wr(qup, QUP_OUT_FIFO, ((TAG_DATA | tx[0]) << 16) | TAG_START | (FTS_ADDR << 1));
++		in_wr(qup, QUP_OUT_FIFO, ((TAG_REC | (n & 0xffu)) << 16) | TAG_START | addr8);
++	} else {
++		/* two 16-bit entries per word: (START, byte 0), (byte 1, byte 2), ...; STOP on the last byte */
++		uint32_t val = TAG_START | addr8;
++		for (uint32_t i = 0; i < n; i++) {
++			uint32_t e = (i == n - 1 ? TAG_STOP : TAG_DATA) | tx[i];
++			if (i & 1) {
++				val = e;
++				if (i == n - 1) {
++					in_wr(qup, QUP_OUT_FIFO, val);
++				}
++			} else {
++				in_wr(qup, QUP_OUT_FIFO, val | e << 16);
++			}
++		}
++	}
++	if (qup_set_state(ST_RUN)) {
++		return -1;
++	}
++	for (int t = 0;; t++) {
++		if ((r = qup_check_err())) {
++			return r;
++		}
++		uint32_t op = in_rd(qup, QUP_OPERATIONAL);
++		if (rd) {
++			if (block && (op & OP_IN_SVC)) in_wr(qup, QUP_OPERATIONAL, OP_IN_SVC);
++			while (got < n && (in_rd(qup, QUP_OPERATIONAL) & OP_IN_NOT_EMPTY)) {
++				uint32_t v = in_rd(qup, QUP_IN_FIFO);
++				rx[got++] = (uint8_t)v;
++				if (got < n) {
++					rx[got++] = (uint8_t)(v >> 16);
++				}
++			}
++			if (got == n) {
++				break;
++			}
++		} else if (!(op & OP_OUT_NOT_EMPTY) && (op & (OP_MX_OUT_DONE | OP_OUT_SVC))) {
++			break;
++		}
++		if (t >= 20000) {
++			in_wr(qup, QUP_SW_RESET, 1);
++			return -4;
++		}
++		delay(5);
++	}
++	for (int t = 0; in_rd(qup, QUP_I2C_STATUS) & I2C_BUS_ACTIVE; t++) {
++		if (t >= 5000) {
++			return -4;
++		}
++		delay(2);
++	}
++	r = qup_check_err();    /* a NACK on the last byte shows once the bus is idle */
++	in_wr(qup, QUP_OPERATIONAL, OP_OUT_SVC | OP_IN_SVC);
++	if (qup_set_state(ST_RESET) && !r) {
++		r = -1;
++	}
++	return r;
++}
++
++static void
++tlmm_cfg(unsigned pin, unsigned func, unsigned pull, unsigned drive, bool out, bool high)
++{
++	if (out) {
++		/* latch first, then the output enable (reset is active low) */
++		in_wr(tlmm, GPIO_IO(pin), (in_rd(tlmm, GPIO_IO(pin)) & ~2u) | (high ? 2u : 0u));
++	}
++	uint32_t cfg = in_rd(tlmm, GPIO_CTL(pin)) & ~0x3ffu;
++	in_wr(tlmm, GPIO_CTL(pin), cfg | (func << 2) | pull | (drive << 6) | (out ? 0x200u : 0u));
++}
++
++static bool
++touch_hw_init(void)
++{
++	static const uint8_t blk[4] = {4, 16, 32, 0};
++
++	tlmm_cfg(GPIO_SDA, 2, 0, 0, false, false);      /* blsp_i2c3, no pull (board pull-ups), 2 mA */
++	tlmm_cfg(GPIO_SCL, 2, 0, 0, false, false);
++	tlmm_cfg(GPIO_ATTN, 0, 3, 3, false, false);     /* input, pull-up */
++	tlmm_cfg(GPIO_RST, 0, 3, 3, true, false);
++	in_sleep(&touch_chan, 20);
++	tlmm_cfg(GPIO_RST, 0, 3, 3, true, true);        /* out of reset */
++	in_sleep(&touch_chan, 200);
++
++	if (in_rd(gcc, 0x20) & 0x80000000u) {
++		in_wr(gcc, 0x04, 0);                    /* source XO, divider bypass */
++		in_wr(gcc, 0x00, in_rd(gcc, 0x00) | 1u);
++		for (int i = 0; i < 1000 && (in_rd(gcc, 0x00) & 1u); i++) {
++			delay(1);
++		}
++		if (in_rd(gcc, 0x00) & 1u) return false;
++		in_wr(gcc, 0x20, in_rd(gcc, 0x20) | 1u);
++		for (int i = 0; i < 1000 && (in_rd(gcc, 0x20) & 0x80000000u); i++) {
++			delay(1);
++		}
++		if (in_rd(gcc, 0x20) & 0x80000000u) {
++			printf("TOUCH: QUP3 clock did not start (cmd %#x cbcr %#x)\n",
++			    in_rd(gcc, 0x00), in_rd(gcc, 0x20));
++			return false;
++		}
++	}
++	if ((in_rd(gcc, 0x04) & 0x71fu) > 1u) {
++		printf("TOUCH: QUP parent/divider differs from 19.2MHz XO\n"); return false;
++	}
++	in_wr(qup, QUP_SW_RESET, 1);
++	if (qup_poll(ST_RESET, ST_MASK)) {
++		printf("TOUCH: QUP3 reset timeout (state %#x)\n", in_rd(qup, QUP_STATE));
++		return false;
++	}
++	uint32_t io = in_rd(qup, QUP_IO_MODE);
++	uint32_t ob = blk[io & 3u], ib = blk[(io >> 5) & 3u];
++	if (!ob || !ib) {
++		printf("TOUCH: QUP3 io mode %#x unsupported\n", io);
++		return false;
++	}
++	qup_out_fifo = ob / 2 * (2u << ((io >> 2) & 7u));
++	qup_in_fifo = ib / 2 * (2u << ((io >> 7) & 7u));
++	printf("TOUCH: QUP3 hw %#x io %#x fifo in %u out %u\n",
++	    in_rd(qup, QUP_HW_VERSION), io, qup_in_fifo, qup_out_fifo);
++	return true;
++}
++
++
++/* Repeated START register read. Register byte has DATA (no STOP), then
++ * address+R and receive length. This matches stock fts_i2c_read(). */
++static int fts_read(uint8_t reg, uint8_t *buf, unsigned n)
++{
++	return qup_msg(1, &reg, buf, n);
++}
++
++static bool fts_report(const uint8_t *buf, unsigned *previous)
++{
++	unsigned count = buf[2] & 15u, active = 0, seen = 0;
++	unsigned xs[FTS_CONTACTS] = {}, ys[FTS_CONTACTS] = {};
++	if (count > FTS_CONTACTS) return false;
++	for (unsigned i = 0; i < FTS_CONTACTS; i++) {
++		const uint8_t *p = buf + 3 + 6*i;
++		unsigned id = p[2] >> 4, event = p[0] >> 6;
++		if (id >= FTS_CONTACTS) break;
++		if ((seen & (1u << id)) || event == 3) return false;
++		seen |= 1u << id;
++		if (event == 1) continue;
++		xs[id] = ((p[0] & 15u) << 8) | p[1];
++		ys[id] = ((p[2] & 15u) << 8) | p[3];
++		if (xs[id] >= 1080 || ys[id] >= 2280) return false;
++		active |= 1u << id;
++	}
++	if ((unsigned)__builtin_popcount(active) != count) return false;
++	for (unsigned i = 0; i < FTS_CONTACTS; i++) {
++		if (active & (1u << i)) sweet_hid_touch(i, 1, xs[i], ys[i]);
++		else if (*previous & (1u << i)) sweet_hid_touch(i, 0, 0, 0);
++	}
++	*previous = active;
++	return true;
++}
++
++static void touch_thread(__unused void *arg, __unused wait_result_t result)
++{
++	unsigned active = 0;
++	uint8_t hi = 0, lo = 0, frame[FTS_REPORT_BYTES];
++	vm_offset_t ahb = ml_io_map(0x01801000, 0x100);
++	tlmm = ml_io_map(TLMM_PA, TLMM_SIZE);
++	gcc = ml_io_map(GCC_QUP3_PA, 0x100);
++	qup = ml_io_map(QUP3_PA, 0x600);
++	if (!ahb || !tlmm || !gcc || !qup || (in_rd(ahb,8) & (1u<<31))) {
++		printf("TOUCH: STOP mappings/BLSP1 AHB clock unavailable\n"); goto done;
++	}
++	if (!touch_hw_init()) { printf("TOUCH: STOP QUP3 setup\n"); goto done; }
++	int err = fts_read(0xa3, &hi, 1);
++	if (!err) err = fts_read(0x9f, &lo, 1);
++	printf("TOUCH: I2C3@38 chip=%02x%02x err=%d\n", hi, lo, err);
++	if (err || hi != 0x87 || lo != 0x19) {
++		printf("TOUCH: STOP inspect L6/LAB/IBB and bus handoff\n"); goto done;
++	}
++	printf("TOUCH: FT8719 ready, polling GPIO65 for HID\n");
++	for (;;) {
++		if (!(in_rd(tlmm, GPIO_IO(GPIO_ATTN)) & 1u) || active) {
++			err = fts_read(0, frame, sizeof(frame));
++			if (err) { printf("TOUCH: STOP report read %d\n", err); break; }
++			if (!fts_report(frame, &active)) {
++				printf("TOUCH: STOP malformed contact frame\n"); break;
++			}
++		}
++		in_sleep(&touch_chan, 8);
++	}
++	for (unsigned i=0; i<FTS_CONTACTS; i++)
++		if (active & (1u<<i)) sweet_hid_touch(i, 0, 0, 0);
++done:
++	(void)thread_terminate(current_thread());
++}
++
++#include "zenfone_power.h"
++#if defined(ZENFONE_GPU_ENABLED)
++#include "zenfone_gpu.h"
++#endif
++void zenfone_touch_start(void)
++{
++#if defined(ZENFONE_GPU_ENABLED)
++	zen_gpu_probe();
++#endif
++	zen_power_start();
++	thread_t thread;
++	if (kernel_thread_start(touch_thread, NULL, &thread) == KERN_SUCCESS)
++		thread_deallocate(thread);
++	else printf("TOUCH: STOP could not start input thread\n");
++}
++#endif
+diff --git a/iokit/Kernel/arm/ZenBattery.h b/iokit/Kernel/arm/ZenBattery.h
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/ZenBattery.h
+@@ -0,0 +1,67 @@
++/* PMI8950 fuel gauge/charger, live ASUS SID2. Observer EXT_READL only.
++ * Register semantics: stock qpnp-fg.c and qpnp-smbcharger.c.
++ * Never configure charger, PMIC, SRAM/profile, interrupts or thermal limits. */
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++static vm_offset_t zen_bat_obs[4];
++static const unsigned zen_bat_pages[4]={0x240,0x210,0x212,0x213};
++static unsigned zen_bat_soc(unsigned raw) {
++    if (!raw) return 0;
++    if (raw==255) return 100;
++    return ((raw-1)*98+126)/253+1;
++}
++static bool zen_bat_init(void) {
++    vm_offset_t core=ml_io_map(0x0200f000,0x1000);
++    if (!core || *(volatile uint32_t *)core!=0x20010000u) return false;
++    for(unsigned p=0;p<4;p++) {
++        int found=-1;
++        for(unsigned i=0;i<128;i++) {
++            uint32_t v=*(volatile uint32_t *)(core+0x800+4*i);
++            if(v && ((v>>8)&0xfff)==zen_bat_pages[p]) {
++                if(found>=0) return false;
++                found=(int)i;
++            }
++        }
++        if(found<0) return false;
++        zen_bat_obs[p]=ml_io_map(0x02c00000UL+0x8000UL*(unsigned)found,0x1000);
++        if(!zen_bat_obs[p]) return false;
++    }
++    return true;
++}
++static bool zen_bat_read(unsigned addr,unsigned n,unsigned *value) {
++    // Explicit allowlist: SOC shadow/status, battery presence, USB/charger status.
++    if (!((addr==0x4009 && n==2) || (n==1 && (addr==0x4010 || addr==0x1208 ||
++        addr==0x1310 || addr==0x130d || addr==0x1010 || addr==0x100e)))) return false;
++    unsigned p=0;while(p<4 && zen_bat_pages[p]!=(0x200|(addr>>8))) p++;
++    if(p==4 || !zen_bat_obs[p]) return false;
++    vm_offset_t base=zen_bat_obs[p];
++    *(volatile uint32_t *)base=(1u<<27)|((addr&255)<<4)|(n-1);
++    __asm__ volatile("dsb sy" ::: "memory");
++    for(unsigned i=0;i<100;i++) {
++        uint32_t s=*(volatile uint32_t *)(base+8);
++        if(s&1) {
++            if(s&14) return false;
++            *value=*(volatile uint32_t *)(base+0x18)&(n==2?65535:255);
++            return true;
++        }
++        IODelay(1);
++    }
++    return false;
++}
++struct zen_bat_sample {unsigned percent;bool external,charging,full;};
++static bool zen_bat_decode(unsigned soc,unsigned ready,unsigned present,unsigned usb,
++    unsigned input,unsigned rt,unsigned status,zen_bat_sample *out) {
++    if((soc&255)!=(soc>>8) || !(ready&32) || !(present&128)) return false;
++    out->percent=zen_bat_soc(soc&255);
++    out->external=(usb&4) && !(usb&2) && (input&0x38);
++    out->full=out->external && (rt&0x82);
++    out->charging=out->external && !out->full && !(status&8) && (status&6);
++    return true;
++}
++static bool zen_bat_sample_read(zen_bat_sample *out) {
++    unsigned soc,ready,present,usb,input,rt,status;
++    return zen_bat_read(0x4009,2,&soc) && zen_bat_read(0x4010,1,&ready) &&
++        zen_bat_read(0x1208,1,&present) && zen_bat_read(0x1310,1,&usb) &&
++        zen_bat_read(0x130d,1,&input) && zen_bat_read(0x1010,1,&rt) &&
++        zen_bat_read(0x100e,1,&status) &&
++        zen_bat_decode(soc,ready,present,usb,input,rt,status,out);
++}
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -4,7 +4,7 @@
+  * SOC is an UNCALIBRATED estimate, not a replacement for the Linux QG algo.
+  * See report.md for binary evidence, register provenance and integration.
+  */
+-#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_HEROLTE) || defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
+ #include <device/device_types.h> /* io_buf_ptr_t for private OSKext headers */
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOWorkLoop.h>
+@@ -12,7 +12,10 @@
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <libkern/c++/OSCollectionIterator.h>
+ #include <pexpert/pexpert.h>
+-#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++#include "ZenBattery.h"
++#define BATTERY_DESIGN_MAH 3825u
++#elif defined(ARM64_BOARD_CONFIG_HEROLTE)
+ /* bsd/dev/herolte_battery.c: MAX77854 fuel gauge, read-only. */
+ extern "C" int herolte_fg_init(void);
+ extern "C" int herolte_fg_read(unsigned *percent, unsigned *mv, int *ma,
+@@ -293,7 +296,59 @@
+ }
+ #endif
+ 
+-#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++void
++SweetBattery::poll(void)
++{
++	zen_bat_sample s;
++	if (!fReal || !zen_bat_sample_read(&s)) {
++		putBool("ZenBatterySampleValid", false);
++		updateStatus();
++		if (fLastMode != -2) {
++			IOLog("ZEN BATTERY: read invalid; retaining last valid values\n");
++		}
++		fLastMode = -2;
++		return;
++	}
++	setBatteryInstalled(true);
++	const unsigned capacity = (3825u * s.percent + 50) / 100;
++	setCurrentCapacity(capacity);
++	setMaxCapacity(3825);
++	setExternalConnected(s.external);
++	setExternalChargeCapable(s.external);
++	setIsCharging(s.charging);
++	setTimeRemaining(-1);
++	setAtWarnLevel(false);
++	setAtCriticalLevel(false);
++	putBool("FullyCharged", s.full);
++	putBool("AppleRawExternalConnected", s.external);
++	putNumber("AppleRawCurrentCapacity", capacity);
++	putNumber("AppleRawMaxCapacity", 3825);
++	putNumber("DesignCapacity", 3825);
++	putBool("ZenBatterySampleValid", true);
++	putBool("SweetBatteryFallback", false);
++	putBool("SweetBatterySOCEstimated", false);
++	int mode = (int)s.percent | (s.external ? 256 : 0) | (s.charging ? 512 : 0) | (s.full ? 1024 : 0);
++	if (mode != fLastMode) {
++		IOLog("ZEN BATTERY: SOC=%u%% external=%d charging=%d full=%d\n",
++		    s.percent, s.external, s.charging, s.full);
++	}
++	OSDictionary *legacy = OSDictionary::withCapacity(3);
++	if (legacy) {
++		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey, kIOBatteryFlagsKey};
++		UInt32 values[] = {capacity, 3825, (UInt32)(kIOBatteryInstalled |
++		    (s.external ? kIOBatteryChargerConnect : 0) | (s.charging ? kIOBatteryCharge : 0))};
++		for (unsigned i = 0; i < 3; i++) {
++			OSNumber *v = OSNumber::withNumber(values[i], 32);
++			if (v) { legacy->setObject(keys[i], v); v->release(); }
++		}
++		setLegacyIOBatteryInfo(legacy);
++		legacy->release();
++	}
++	fLastMode = mode;
++	updateStatus();
++}
++#elif defined(ARM64_BOARD_CONFIG_HEROLTE)
+ void
+ SweetBattery::poll(void)
+ {
+@@ -375,7 +430,16 @@
+ 	if (!IOPMPowerSource::start(provider)) {
+ 		return false;
+ 	}
+-#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++	int real = 0;
++	(void)PE_parse_boot_argn("zenbattery", &real, sizeof(real));
++	if (real != 1) return false;
++	IOLog("ZEN BATTERY: ASUS driver start; observer initialization\n");
++	if (!zen_bat_init()) { IOLog("ZEN BATTERY: STOP arbiter/channel/map check\n"); return false; }
++	zen_bat_sample first;
++	if (!zen_bat_sample_read(&first)) { IOLog("ZEN BATTERY: initial sample invalid; no source published\n"); return false; }
++	fReal = true;
++#elif defined(ARM64_BOARD_CONFIG_HEROLTE)
+ 	/* Default on; herofg=0 keeps the static fallback. */
+ 	fReal = herolte_fg_init() == 0;
+ #else
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -459,6 +459,9 @@
+ 			fLogicalW = (int)((uint64_t)lw * 2560 / lh);
+ 		}
+ 	}
++#elif defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++	fPanelW = fLogicalW = 1080;
++	fPanelH = fLogicalH = 2280;
+ #elif defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	fPanelW = fLogicalW = 1080;
+ 	fPanelH = fLogicalH = 1920;
+@@ -479,6 +482,8 @@
+ 	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
+ #endif
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#elif defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++	setProperty("SurfaceHeight", (unsigned long long)(144 << 16), 32);
+ #elif defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	setProperty("SurfaceHeight", (unsigned long long)(121 << 16), 32);
+ #else
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -72,7 +72,9 @@ const char * gIOKernelConfigTables =
+     "   {"
+     "     'IOClass'         = AppleCLCD;"
+     "     'IOProviderClass' = IOPlatformDevice;"
+-#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++    "     'IONameMatch'     = 'asus,a001d-display';"
++#elif defined(ARM64_BOARD_CONFIG_A5XELTE)
+     "     'IONameMatch'     = 'samsung,a5xelte-display';"
+ #else
+     "     'IONameMatch'     = 'sweet,display';"
+@@ -89,7 +91,7 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetHIDTouch;"
+     "   },"
+-#if !defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if !defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_HEROLTE) || defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
+     "   {"
+     "     'IOClass'         = SweetBattery;"
+     "     'IOProviderClass' = IOResources;"

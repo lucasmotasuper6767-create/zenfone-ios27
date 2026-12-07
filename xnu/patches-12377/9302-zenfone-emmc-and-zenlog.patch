@@ -1,0 +1,747 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -106,4 +106,6 @@ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
+ bsd/dev/a5xelte_emmc.c			standard
++bsd/dev/zenfone_sdhci.c			standard
++bsd/dev/zenfone_touch.c			standard
+ bsd/dev/herolte_ufs.c			standard
+ bsd/dev/herolte_touch.c			standard
+diff --git a/bsd/dev/zenfone_bootlog.h b/bsd/dev/zenfone_bootlog.h
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/zenfone_bootlog.h
+@@ -0,0 +1,96 @@
++/* ASUS console archive. No disk I/O in console context. Prefix never wraps. */
++#define ZEN_LOG_BYTES (16u * 1024u * 1024u)
++#define ZEN_LOG_OFFSET (20ULL * 1024 * 1024 * 1024 + 1024 * 1024)
++#define ZEN_LOG_SECTORS (1u + ZEN_LOG_BYTES / 512u)
++static uint8_t zen_log_data[ZEN_LOG_BYTES];
++static uint32_t _Atomic zen_log_lock, zen_log_used;
++static uint64_t _Atomic zen_log_dropped;
++static uint64_t zen_log_lba;
++static bool zen_log_started;
++static int zen_log_chan;
++void zenfone_log_append(const char *, int);
++void zenfone_log_append(const char *s, int n) {
++ if(n<=0) return;
++ boolean_t irq=ml_set_interrupts_enabled(FALSE);
++ /* Never wait/recurse in console context, including early startup/panic. */
++ if(!os_atomic_cmpxchg(&zen_log_lock,0,1,acquire)) {
++  os_atomic_add(&zen_log_dropped,(uint64_t)n,relaxed);
++  ml_set_interrupts_enabled(irq); return;
++ }
++ uint32_t used=os_atomic_load(&zen_log_used,relaxed);
++ uint32_t take=MIN((uint32_t)n,ZEN_LOG_BYTES-used);
++ memcpy(zen_log_data+used,s,take);
++ os_atomic_store(&zen_log_used,used+take,release);
++ if(take<(uint32_t)n) os_atomic_add(&zen_log_dropped,(uint64_t)n-take,relaxed);
++ os_atomic_store(&zen_log_lock,0,release);
++ ml_set_interrupts_enabled(irq);
++}
++static bool zen_log_geometry(void) {
++ uint64_t relative=ZEN_LOG_OFFSET/512;
++ return zenfone_emmc_writable() && relative<user_count &&
++   ZEN_LOG_SECTORS<=user_count-relative &&
++   userdata_range(user_first+relative,ZEN_LOG_SECTORS) &&
++   user_first+relative+ZEN_LOG_SECTORS-1<=UINT32_MAX;
++}
++struct zen_log_header {
++ char magic[8]; uint32_t version,limit;
++ uint64_t committed,dropped,sequence,offset;
++ uint32_t data_crc,header_crc;
++};
++_Static_assert(sizeof(struct zen_log_header)==56,"archive header ABI");
++static uint32_t zen_log_crc_update(uint32_t c,const uint8_t *p,size_t n) {
++ while(n--) { c^=*p++; for(unsigned i=0;i<8;i++) c=(c>>1)^(0xedb88320U & (0U-(c&1))); }
++ return c;
++}
++/* All callers hold the existing storage mutex; all writes still use CMD24 guard. */
++static int zen_log_write(uint64_t index,uint8_t *data) {
++ if(!zen_log_geometry() || index>=ZEN_LOG_SECTORS ||
++    zen_log_lba!=user_first+ZEN_LOG_OFFSET/512) return EROFS;
++ return write_sector(zen_log_lba+index,data);
++}
++static void zen_log_thread(__unused void *arg,__unused wait_result_t wr) {
++ uint32_t flushed=0,crc=~0U;
++ uint64_t seq=0,last_dropped=UINT64_MAX;
++ uint8_t block[512];
++ for(;;) {
++  uint32_t total=os_atomic_load(&zen_log_used,acquire);
++  uint64_t dropped=os_atomic_load(&zen_log_dropped,relaxed);
++  uint32_t target=MIN(total,flushed+64u*1024u);
++  int error=0;
++  for(uint32_t pos=flushed;pos<target;) {
++   uint32_t base=pos&~511u,amount=MIN(512u,target-base);
++   memset(block,0,sizeof(block));memcpy(block,zen_log_data+base,amount);
++   lck_mtx_lock(&zen_emmc_lock);
++   error=zen_log_write(1u+base/512u,block);
++   lck_mtx_unlock(&zen_emmc_lock);
++   if(error) break;
++   pos=base+amount;
++  }
++  if(!error && (target!=flushed || dropped!=last_dropped)) {
++   uint32_t next_crc=zen_log_crc_update(crc,zen_log_data+flushed,target-flushed);
++   struct zen_log_header h={.magic={'Z','E','N','L','O','G','1',0},
++    .version=1,.limit=ZEN_LOG_BYTES,.committed=target,.dropped=dropped,
++    .sequence=++seq,.offset=ZEN_LOG_OFFSET,.data_crc=~next_crc,.header_crc=0};
++   memset(block,0,sizeof(block));memcpy(block,&h,sizeof(h));
++   h.header_crc=zen_crc32(block,sizeof(block));memcpy(block,&h,sizeof(h));
++   lck_mtx_lock(&zen_emmc_lock);error=zen_log_write(0,block);lck_mtx_unlock(&zen_emmc_lock);
++   if(!error) {flushed=target;crc=next_crc;last_dropped=dropped;}
++  }
++  if(error) {printf("ZENLOG: archive write failed %d; STOP, no retry\n",error);break;}
++  (void)tsleep(&zen_log_chan,PZERO,"zenlog",MAX(1,hz/10));
++ }
++ /* Park the failed worker; never return from a kernel continuation. */
++ for(;;) (void)tsleep(&zen_log_chan,PZERO,"zenlogstop",hz*60);
++}
++static void zen_log_start(void) {
++ uint32_t enabled=0;thread_t thread;
++ PE_parse_boot_argn("zenlog",&enabled,sizeof(enabled));
++ if(enabled!=1 || zen_log_started) return;
++ /* Called only after exact20GiB HFSX geometry validation in rootdev. */
++ if(!zen_log_geometry()) {printf("ZENLOG: disabled: RO or insufficient validated userdata tail\n");return;}
++ zen_log_lba=user_first+ZEN_LOG_OFFSET/512;
++ zen_log_started=true;
++ printf("ZENLOG: userdata+%llu; prefix limit=%u, losses counted; outside20GiB HFSX\n",ZEN_LOG_OFFSET,ZEN_LOG_BYTES);
++ if(kernel_thread_start(zen_log_thread,NULL,&thread)==KERN_SUCCESS) thread_deallocate(thread);
++ else printf("ZENLOG: worker start failed; RAM capture only\n");
++}
+diff --git a/bsd/dev/zenfone_sdhci.c b/bsd/dev/zenfone_sdhci.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/zenfone_sdhci.c
+@@ -0,0 +1,562 @@
++/* A001D GPT-confined SDHCI, with host/card initialization adapted from ios-vince
++ * 0091-vince-hfs-emmc-root.patch (401873c2), arabaci0711-ux, 2026-10-29.
++ * See docs/CREDITS.md and docs/ios-vince-emmc-comparison.md.
++ * CMD24 writes only validated userdata. No erase, trim, secure, RPMB or partition switch.
++ * CMD0/1/2/3/7 and exactly two volatile CMD6 configurations initialize the card.
++ * No recovery or automatic retry after an error.
++ */
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <machine/atomic.h>
++#include <machine/machine_routines.h>
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern int hz;
++void zenfone_emmc_probe(void);
++bool zenfone_emmc_writable(void);
++int zenfone_emmc_rootdev(dev_t *dev);
++
++/* CONFIRMED live DTB + kernel_a001d msm8953.dtsi. */
++#define HC_PA 0x07824900UL
++#define GCC_PA 0x01800000UL
++#define CQ_PA 0x07824e00UL
++/* CONFIRMED kernel_a001d SDHCI register definitions (sdhci.h). */
++#define BLKSZ 0x04
++#define BLKCNT 0x06
++#define ARG 0x08
++#define MODE 0x0c
++#define CMD 0x0e
++#define RESP 0x10
++#define FIFO 0x20
++#define STATE 0x24
++#define HOST 0x28
++#define POWER 0x29
++#define CLOCK 0x2c
++#define STATUS 0x30
++#define INTEN 0x34
++#define SIGNAL 0x38
++#define HOST2 0x3e
++#define VERSION 0xfe
++#define ERRORS 0xffff8000U
++#define POLL_ENABLE (ERRORS | 0x33U) /* response, transfer complete, write/read ready */
++#define SECTOR 512U
++#define MAX_GPT 256U /* Software bound, not hardware geometry. */
++static vm_offset_t hc, core;
++static uint64_t capacity, user_first, user_count;
++static dev_t root_dev;
++static bool initialized, failed, gpt_valid, writes_enabled, cache_enabled;
++enum zen_direction { ZEN_NONE, ZEN_READ, ZEN_WRITE };
++static uint16_t card_rca;
++static unsigned init_phase, write_delay_us;
++static vm_offset_t gcc;
++/* Subtraction avoids end-LBA overflow; geometry is usable only AFTER all GPT
++ * CRC, overlap and range checks. Every CMD24 must pass this at submission. */
++static bool userdata_range(uint64_t lba, uint64_t n) {
++ return gpt_valid && user_count && n && lba<capacity && n<=capacity-lba &&
++     lba>=user_first && lba-user_first<user_count && n<=user_count-(lba-user_first);
++}
++static bool command_allowed(unsigned cmd, uint32_t arg, unsigned direction) {
++ if(direction==ZEN_WRITE)
++  return !failed && writes_enabled && init_phase==7 && cmd==24 && userdata_range(arg,1);
++ if(direction==ZEN_READ)
++  return init_phase==7 && ((cmd==8 && arg==0) || ((cmd==17 || cmd==18) && arg<capacity));
++ if(direction!=ZEN_NONE) return false;
++ if(cmd==13) return init_phase>=4 && card_rca==2 && arg==0x20000;
++ switch(init_phase) {
++ case 0: return cmd==0 && arg==0;
++ case 1: return cmd==1 && arg==0x40ff8080;
++ case 2: return cmd==2 && arg==0;
++ case 3: return cmd==3 && arg==0x20000;
++ case 4: return cmd==7 && arg==0x20000;
++ case 5: return cmd==6 && arg==0x03b70200;
++ case 6: return cmd==6 && arg==0x03b90100;
++ default: return false;
++ }
++}
++static uint8_t entries[MAX_GPT * 128];
++static uint8_t sector[SECTOR];
++static uint64_t starts[MAX_GPT], ends[MAX_GPT];
++static LCK_GRP_DECLARE(zen_emmc_grp, "zen_emmc");
++static LCK_MTX_DECLARE(zen_emmc_lock, &zen_emmc_grp);
++static uint32_t r32(unsigned o) { return *(volatile uint32_t *)(hc + o); }
++static uint16_t r16(unsigned o) { return *(volatile uint16_t *)(hc + o); }
++static uint8_t r8(unsigned o) { return *(volatile uint8_t *)(hc + o); }
++static void w32(unsigned o, uint32_t v) { *(volatile uint32_t *)(hc + o)=v; __asm__ volatile("dsb sy" ::: "memory"); if(write_delay_us) delay(write_delay_us); }
++static uint32_t le32(const uint8_t *p) { return p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24; }
++static uint64_t le64(const uint8_t *p) { return le32(p)|(uint64_t)le32(p+4)<<32; }
++static uint32_t zen_crc32(const uint8_t *p, size_t n) {
++ uint32_t c=~0U;
++ while(n--) { c^=*p++; for(unsigned i=0;i<8;i++) c=(c>>1)^(0xedb88320U & (0U-(c&1))); }
++ return ~c;
++}
++static int stop(const char *why) {
++ failed=true; printf("EMMC: STOP: %s; no recovery writes/retry\n",why); return EIO;
++}
++static void snapshot(const char *phase) {
++ printf("EMMC: %s CMD=%04x ARG=%08x MODE=%04x RSP=%08x\n",
++     phase,r16(CMD),r32(ARG),r16(MODE),r32(RESP));
++ printf("EMMC: ST=%08x EN=%08x SIG=%08x PRESENT=%08x\n",
++     r32(STATUS),r32(INTEN),r32(SIGNAL),r32(STATE));
++ printf("EMMC: CLOCK=%04x VENDOR=%08x DLLCFG=%08x DLL=%08x\n",
++     r16(CLOCK),r32(0x10c),r32(0x100),r32(0x108));
++ if(core) printf("EMMC: CORE_MODE=%08x PWR_ST=%08x PWR_CTL=%08x\n",
++     *(volatile uint32_t *)(core+0x78),*(volatile uint32_t *)(core+0xdc),
++     *(volatile uint32_t *)(core+0xe8));
++}
++static int wait_status(uint32_t mask) {
++ uint64_t limit; clock_interval_to_deadline(1000, NSEC_PER_MSEC, &limit);
++ for(;;) {
++  bool late=mach_absolute_time()>=limit;
++  uint32_t s=r32(STATUS);
++  if(s & ERRORS) { printf("EMMC: error status=%08x present=%08x\n",s,r32(STATE)); return stop("SDHCI command/data error"); }
++  if(s & mask) { w32(STATUS,s & mask); return 0; }
++  if(late) break;
++ }
++ snapshot("TIMEOUT");
++ return stop("SDHCI 1s timeout");
++}
++#define MAX_READ_BLOCKS 64U
++static int transfer_blocks(unsigned cmd,uint32_t arg,uint32_t nblocks,uint8_t *data,uint32_t *response,unsigned direction) {
++ if(failed) return EIO;
++ if((data!=NULL)!=(direction!=ZEN_NONE) || !command_allowed(cmd,arg,direction)) {
++  printf("EMMC: REJECT CMD%u ARG=%08x direction=%u phase=%u userdata=%llu+%llu\n",cmd,arg,direction,init_phase,(unsigned long long)user_first,(unsigned long long)user_count);
++  return stop("transport allowlist");
++ }
++ if(data) {
++  if(cmd==18) {
++   if(direction!=ZEN_READ || nblocks<2 || nblocks>MAX_READ_BLOCKS || nblocks>capacity-arg)
++    return stop("CMD18 bounds");
++  } else if(nblocks!=1) {
++   return stop("single-block count");
++  }
++ }
++ if(r32(STATE)&3) return stop("CMD/DATA inhibit set");
++ w32(STATUS,POLL_ENABLE);
++ if(data) w32(BLKSZ,SECTOR | (nblocks<<16));
++ unsigned flags=0x1a; /* R1 */
++ if(cmd==0) flags=0;
++ if(cmd==1) flags=2; /* R3: no CRC or index check; never decode as R1 */
++ if(cmd==2) flags=9; /* R2, 136 bits */
++ if(cmd==7 || cmd==6) flags=0x1b; /* R1b, wait for busy completion */
++ if(data) flags|=0x20;
++ uint32_t mode=0;
++ if(data) mode=(direction==ZEN_WRITE)?0x02U:((cmd==18)?0x36U:0x12U); /* CMD18: multi+read+autoCMD12+blkcnt */
++ w32(ARG,arg);
++ w32(MODE,mode | ((cmd<<8 | flags)<<16));
++ if(cmd!=17 && cmd!=18 && cmd!=24 && cmd!=13) printf("EMMC: CMD%u sent ARG=%08x phase=%u\n",cmd,arg,init_phase);
++ if(wait_status(1)) return EIO;
++ uint32_t resp=r32(RESP);
++ if(response) *response=resp;
++ if(cmd!=0 && cmd!=1 && cmd!=2 && (resp & 0xfd380080U)) {
++  printf("EMMC: CMD%u R1=%08x state=%u\n",cmd,resp,(resp>>9)&15);
++  return stop("card R1 error");
++ }
++ if(cmd==7 || cmd==6) { if(wait_status(2)) return EIO; }
++ if(data) {
++  for(uint32_t b=0;b<nblocks;b++) {
++   uint8_t *blk=data+b*SECTOR;
++   if(wait_status(direction==ZEN_WRITE?0x10:0x20)) return EIO;
++   for(unsigned i=0;i<SECTOR;i+=4) {
++    if(direction==ZEN_WRITE) w32(FIFO,le32(blk+i));
++    else { uint32_t v=r32(FIFO); memcpy(blk+i,&v,4); }
++   }
++  }
++  if(wait_status(2)) return EIO;
++ }
++ return 0;
++}
++static int transfer(unsigned cmd,uint32_t arg,uint8_t *data,uint32_t *response,unsigned direction) {
++ return transfer_blocks(cmd,arg,data?1U:0U,data,response,direction);
++}
++static int command(unsigned cmd,uint32_t arg,uint8_t *data,uint32_t *response) {
++ return transfer(cmd,arg,data,response,data?ZEN_READ:ZEN_NONE);
++}
++static int read_sectors(uint64_t lba,uint32_t nblocks,uint8_t *buf) {
++ if(!nblocks || nblocks>MAX_READ_BLOCKS || lba>UINT32_MAX || lba>=capacity || nblocks>capacity-lba) return EINVAL;
++ if(nblocks==1) return transfer_blocks(17,(uint32_t)lba,1,buf,NULL,ZEN_READ);
++ return transfer_blocks(18,(uint32_t)lba,nblocks,buf,NULL,ZEN_READ);
++}
++bool zenfone_emmc_writable(void) { return initialized && gpt_valid && writes_enabled && !failed; }
++/* A single-sector write is synchronous through card READY_FOR_DATA/TRAN.
++ * Cache must be disabled (EXT_CSD guard below): no prohibited CMD6 flush. */
++static int write_sector(uint64_t lba,uint8_t *p) {
++ if(lba>UINT32_MAX || !userdata_range(lba,1) || !zenfone_emmc_writable()) {
++  printf("EMMC: REJECT WRITE LBA=%llu userdata=%llu+%llu enabled=%u\n",lba,user_first,user_count,writes_enabled);
++  return EROFS;
++ }
++ if(transfer(24,(uint32_t)lba,p,NULL,ZEN_WRITE)) return EIO;
++ uint64_t end; clock_interval_to_deadline(1000,NSEC_PER_MSEC,&end);
++ for(;;) {
++  uint32_t v;
++  if(command(13,0x20000,NULL,&v)) return EIO;
++  unsigned state=(v>>9)&15;
++  if(state==4 && (v&0x100)) return 0;
++  if(state!=7 && state!=6 && state!=4) return stop("CMD24 unexpected card state");
++  if(mach_absolute_time()>=end) return stop("CMD24 programming timeout; no retry");
++  delay(100);
++ }
++}
++/* Adapted ios-vince mmc_poll/rcg_set/set_clock/pwrctl_ack/mmc_card_init.
++ * Register encodings match kernel_a001d; runtime success remains unverified.
++ * Unlike donor: no MCI_STATUS2+0x6c use (not confirmed in ASUS source), no
++ * recover(), no CMD3 error fallback, and no retry after any failed command. */
++static uint32_t cr(unsigned o) { return *(volatile uint32_t *)(core+o); }
++static void cw(unsigned o,uint32_t v) { *(volatile uint32_t *)(core+o)=v; __asm__ volatile("dsb sy" ::: "memory"); }
++static void gw(unsigned o,uint32_t v) { *(volatile uint32_t *)(gcc+o)=v; __asm__ volatile("dsb sy" ::: "memory"); }
++static int poll_reg(vm_offset_t addr,uint32_t mask,uint32_t want,unsigned ms,const char *why) {
++ uint64_t end; clock_interval_to_deadline(ms,NSEC_PER_MSEC,&end);
++ for(;;) {
++  bool late=mach_absolute_time()>=end;
++  uint32_t v=*(volatile uint32_t *)addr;
++  if((v&mask)==want) return 0;
++  if(late) { printf("EMMC: poll value=%08x mask=%08x want=%08x\n",v,mask,want); snapshot("TIMEOUT"); return stop(why); }
++ }
++}
++static int rcg_set(bool slow) {
++ printf("EMMC: RCG %s\n",slow?"400kHz XO":"50MHz GPLL0");
++ gw(0x42008,slow?0x2017:0x011f);
++ if(slow) { gw(0x4200c,1); gw(0x42010,0xfc); gw(0x42014,0xfb); }
++ gw(0x42004,1);
++ return poll_reg(gcc+0x42004,1,0,10,"RCG UPDATE did not clear; parent clock unverified");
++}
++static int set_clock(bool slow) {
++ w32(CLOCK,0x000e0001);
++ if(rcg_set(slow)) return EIO;
++ write_delay_us=slow?10:0;
++ if(poll_reg(hc+CLOCK,2,2,20,"internal clock not stable")) return EIO;
++ w32(CLOCK,0x000e0005); delay(100); return 0;
++}
++static int power_ack(void) {
++ uint32_t v=cr(0xdc);
++ printf("EMMC: power requests=%08x (inherited rails, no PMIC writes)\n",v);
++ /* Only already-powered 1.8V IO requests can be satisfied. Never pretend
++  * to have powered off a rail or changed to high-voltage IO. */
++ if(v & ~6U) return stop("power OFF/HIGH/unknown request; regulator operation missing");
++ if(v) { cw(0xe4,v); cw(0xe8,cr(0xe8)|((v&2)?1:0)|((v&4)?4:0)); }
++ return 0;
++}
++static int card_state(const char *where,unsigned expected) {
++ uint32_t v;
++ if(command(13,0x20000,NULL,&v)) return EIO;
++ printf("EMMC: %s R1=%08x state=%u ready=%u\n",where,v,(v>>9)&15,(v>>8)&1);
++ if(((v>>9)&15)!=expected || !(v&0x100)) return stop("unexpected card state/ready");
++ return 0;
++}
++static int card_init(void) {
++ uint32_t v=0;
++ uint32_t pll=*(volatile uint32_t *)(gcc+0x21000);
++ printf("EMMC: GPLL0_MODE=%08x (active bit30 required)\n",pll);
++ if(!(pll&(1U<<30))) return stop("GPLL0 inactive; parent clock enable missing");
++ printf("EMMC: REINIT host + CMD0/1/2/3/7; DATA READ ONLY\n");
++ printf("EMMC: before CMD0 state=UNKNOWN; inherited RSP is stale\n");
++ w32(CLOCK,0x000e0001);
++ if(rcg_set(false)) return EIO;
++ delay(10);
++ printf("EMMC: core software reset, then HC_MODE=2001\n");
++ cw(0,cr(0)|0x80);
++ if(poll_reg(core,0x80,0,10,"core reset did not complete")) return EIO;
++ /* Read back each existing write; never reissue a failed write.
++  * ASUS0008: final mode=1, SDHCI enabled, bit13 not retained. Donor and
++  * stock ASUS set bit13 without testing its readback. Its exact runtime
++  * behavior is unverified here; require bit0, report bit13 diagnostically.
++  * All diagnostic offsets are defined in kernel_a001d. */
++ printf("EMMC: core POWER=%08x VERSION=%08x MODE before=%08x\n",
++     cr(0),cr(0x50),cr(0x78));
++ printf("EMMC: RCG CMD=%08x CFG=%08x AHB=%08x APPS=%08x\n",
++     *(volatile uint32_t *)(gcc+0x42004),
++     *(volatile uint32_t *)(gcc+0x42008),
++     *(volatile uint32_t *)(gcc+0x4201c),
++     *(volatile uint32_t *)(gcc+0x42018));
++ cw(0x78,1);
++ uint32_t mode_first=cr(0x78);
++ printf("EMMC: HC_MODE write=00000001 read=%08x\n",mode_first);
++ cw(0x78,0x2001);
++ uint32_t mode_final=cr(0x78);
++ printf("EMMC: HC_MODE write=00002001 read=%08x missing=%08x\n",
++     mode_final,0x2001U & ~mode_final);
++ printf("EMMC: HC_MODE SDHCI_EN=%u FF_CLK_RST_DIS=%u\n",
++     mode_final&1,(mode_final>>13)&1);
++ if(!(mode_final&1)) {
++  snapshot("HC_MODE readback failure");
++  printf("EMMC: core POWER after=%08x\n",cr(0));
++  return stop("SDHCI mode not enabled; no CMD0 sent");
++ }
++ if(!(mode_final&0x2000))
++  printf("EMMC: bit13 not retained; SDHCI enabled, continuing donor sequence\n");
++ if(power_ack()) return EIO;
++ w32(0x10c,(r32(0x10c)&~((0xfU<<18)|(3U<<8)))|(2U<<8)|(1U<<15)|(1U<<16));
++ w32(SIGNAL,0); w32(INTEN,POLL_ENABLE);
++ w32(HOST,0x0b00); delay(1000);
++ if(power_ack()) return EIO;
++ w32(0x3c,1U<<19); delay(1000);
++ if(power_ack() || set_clock(true)) return EIO;
++ snapshot("HOST initialized"); delay(1000);
++ init_phase=0;
++ if(command(0,0,NULL,NULL)) return EIO;
++ printf("EMMC: after CMD0 state=UNKNOWN (CMD0 has no R1; idle requested)\n");
++ delay(1000); init_phase=1;
++ uint64_t end; clock_interval_to_deadline(1000,NSEC_PER_MSEC,&end);
++ printf("EMMC: before CMD1 state=UNKNOWN (identification, no RCA yet)\n");
++ for(;;) {
++  /* CMD1 busy polling is the identification handshake, never an error retry. */
++  if(command(1,0x40ff8080,NULL,&v)) return EIO;
++  if(v&0x80000000U) break;
++  if(mach_absolute_time()>=end) return stop("CMD1 OCR busy exceeded 1s");
++  delay(1000);
++ }
++ printf("EMMC: after CMD1 OCR=%08x; state=UNKNOWN (R3, not R1)\n",v);
++ if(!(v&0x40000000U)) return stop("card did not negotiate sector addressing");
++ init_phase=2;
++ printf("EMMC: before CMD2 state=UNKNOWN (no RCA)\n");
++ if(command(2,0,NULL,NULL)) return EIO;
++ printf("EMMC: after CMD2 state=UNKNOWN (R2 CID, not R1)\n");
++ init_phase=3; card_rca=2;
++ printf("EMMC: before CMD3 state=UNKNOWN; assigning RCA=2\n");
++ if(command(3,0x20000,NULL,&v)) return EIO;
++ printf("EMMC: CMD3 response R1=%08x state=%u\n",v,(v>>9)&15);
++ init_phase=4;
++ if(card_state("after CMD3 / before CMD7",3)) return EIO;
++ if(command(7,0x20000,NULL,&v)) return EIO;
++ printf("EMMC: CMD7 response R1=%08x state=%u\n",v,(v>>9)&15);
++ init_phase=5;
++ if(card_state("after CMD7 / before CMD6 BUS_WIDTH",4)) return EIO;
++ if(command(6,0x03b70200,NULL,&v)) return EIO;
++ printf("EMMC: CMD6 BUS_WIDTH R1=%08x state=%u\n",v,(v>>9)&15);
++ w32(HOST,0x0b20); init_phase=6;
++ if(card_state("after BUS_WIDTH / before CMD6 HS_TIMING",4)) return EIO;
++ if(command(6,0x03b90100,NULL,&v)) return EIO;
++ printf("EMMC: CMD6 HS_TIMING R1=%08x state=%u\n",v,(v>>9)&15);
++ w32(HOST,0x0b24); init_phase=7;
++ if(card_state("after HS_TIMING (400kHz)",4) || set_clock(false)) return EIO;
++ return card_state("8-bit SDR HS 50MHz",4);
++}
++static int read_sector(uint64_t lba,uint8_t *p) {
++ if(lba>=capacity || lba>UINT32_MAX) return EINVAL;
++ return command(17,(uint32_t)lba,p,NULL);
++}
++static int takeover(void) {
++ /* Read clock branches before touching potentially gated peripheral MMIO.
++  * CONFIRMED clock-local2.c bit31=OFF, bit0=ENABLE, hwio-8953 offsets. */
++ gcc=ml_io_map(GCC_PA,0x80000);
++ if(!gcc) return stop("cannot map GCC");
++ uint32_t ahb=*(volatile uint32_t *)(gcc+0x4201c);
++ uint32_t apps=*(volatile uint32_t *)(gcc+0x42018);
++ uint32_t ice=*(volatile uint32_t *)(gcc+0x5d014);
++ printf("EMMC: GCC AHB=%08x APPS=%08x ICE=%08x\n",ahb,apps,ice);
++ if((ahb&0x80000001U)!=1 || (apps&0x80000001U)!=1)
++  return stop("GCC sdcc1 AHB/APPS clock off; clock enable implementation missing");
++ hc=ml_io_map(HC_PA,0x500);
++ /* CONFIRMED DT core_mem. */
++ core=ml_io_map(0x07824000UL,0x800);
++ vm_offset_t cq=ml_io_map(CQ_PA,0x200);
++ if(!hc || !core || !cq) return stop("cannot map SDHCI/CQHCI");
++ uint32_t cqcfg=*(volatile uint32_t *)(cq+8);
++ printf("EMMC: version=%04x present=%08x clock=%04x power=%02x\n",r16(VERSION),r32(STATE),r16(CLOCK),r8(POWER));
++ printf("EMMC: host=%02x host2=%04x DLL=%08x CQCFG=%08x\n",r8(HOST),r16(HOST2),r32(0x108),cqcfg);
++ if(r16(VERSION)==0xffff || r32(STATE)==0xffffffffU) return stop("invalid/inaccessible host registers");
++ if((r16(CLOCK)&7)!=7) return stop("SDHCI internal/card clock off or unstable");
++ if(!(r8(POWER)&1)) return stop("SDHCI bus power off; PM8953 L8/L5 state UNVERIFIED");
++ if(cqcfg&1) return stop("inherited CQE active; legacy takeover not implemented");
++ snapshot("BEFORE");
++ if(r8(POWER)!=0x0b) return stop("inherited 1.8V IO power not confirmed");
++ if(card_init()) return EIO;
++ if(command(8,0,sector,NULL)) return EIO;
++ printf("EMMC: EXT_CSD rev=%u part=%02x cmdq=%02x sector=%u timing=%u bus=%u\n",sector[192],sector[179],sector[15],sector[61],sector[185],sector[183]);
++ if(sector[192]<2 || sector[192]>8 || (sector[179]&7) || (sector[15]&1) || sector[61])
++  return stop("EXT_CSD not supported user-area/512B/legacy state");
++ cache_enabled=(sector[33]&1)!=0;
++ capacity=le32(sector+212);
++ if(capacity<0x400000) return stop("EXT_CSD capacity not high-capacity MMC");
++ printf("EMMC: capacity=%llu sectors (512B), READ ONLY\n",capacity);
++ return 0;
++}
++static int gpt(void) {
++ gpt_valid=false; user_first=user_count=0;
++ if(read_sector(1,sector)) return EIO;
++ if(memcmp(sector,"EFI PART",8) || le32(sector+8)!=0x10000 || le32(sector+12)<92 || le32(sector+12)>512 || le64(sector+24)!=1)
++  return stop("invalid primary GPT header");
++ uint32_t hcrc=le32(sector+16); memset(sector+16,0,4);
++ if(zen_crc32(sector,le32(sector+12))!=hcrc) return stop("GPT header CRC");
++ uint64_t alt=le64(sector+32),first=le64(sector+40),last=le64(sector+48),table=le64(sector+72);
++ uint32_t n=le32(sector+80),es=le32(sector+84),tcrc=le32(sector+88);
++ if(alt!=capacity-1 || first>last || last>=alt || !n || n>MAX_GPT || es!=128 || table<2 || table>=first || (n*128U+511)/512>first-table)
++  return stop("GPT geometry unsupported");
++ unsigned bytes=n*128;
++ for(unsigned o=0;o<bytes;o+=512) {
++  if(read_sector(table+o/512,sector)) return EIO;
++  memcpy(entries+o,sector,MIN(512U,bytes-o));
++ }
++ if(zen_crc32(entries,bytes)!=tcrc) return stop("GPT entry-array CRC");
++ unsigned used=0;
++ for(unsigned i=0;i<n;i++) {
++  uint8_t *e=entries+i*128; unsigned present=0;
++  for(unsigned j=0;j<16;j++) present|=e[j]; if(!present) continue;
++  uint64_t a=le64(e+32),b=le64(e+40);
++  if(a<first || a>b || b>last) return stop("GPT partition outside usable range");
++  for(unsigned j=0;j<used;j++) if(a<=ends[j] && starts[j]<=b) return stop("GPT partitions overlap");
++  starts[used]=a; ends[used++]=b;
++  char name[37]; for(unsigned j=0;j<36;j++) name[j]=e[56+j*2+1]?'?':(char)e[56+j*2]; name[36]=0;
++  printf("EMMC: GPT %u %s start=%llu size=%llu sectors\n",i+1,name,a,b-a+1);
++  if(!strcmp(name,"userdata")) { if(user_count) return stop("duplicate userdata"); user_first=a; user_count=b-a+1; }
++ }
++ if(!user_count) return stop("GPT userdata missing");
++ if(read_sector(alt,sector)) return EIO;
++ if(memcmp(sector,"EFI PART",8) || le32(sector+8)!=0x10000 || le32(sector+12)<92 ||
++     le32(sector+12)>512 || le64(sector+24)!=alt || le64(sector+32)!=1 ||
++     le64(sector+40)!=first || le64(sector+48)!=last || le32(sector+80)!=n ||
++     le32(sector+84)!=es || le32(sector+88)!=tcrc) return stop("backup GPT header mismatch");
++ uint64_t backup_table=le64(sector+72);
++ uint32_t backup_crc=le32(sector+16);
++ memset(sector+16,0,4);
++ if(zen_crc32(sector,le32(sector+12))!=backup_crc || backup_table<=last ||
++     backup_table>=alt || (bytes+511)/512>alt-backup_table) return stop("backup GPT CRC/geometry");
++ for(unsigned o=0;o<bytes;o+=512) {
++  if(read_sector(backup_table+o/512,sector)) return EIO;
++  if(memcmp(entries+o,sector,MIN(512U,bytes-o))) return stop("backup GPT entry mismatch");
++ }
++ gpt_valid=true;
++ printf("EMMC: GPT CRC validated; userdata %llu+%llu; backup LBA=%llu\n",user_first,user_count,alt);
++ return 0;
++}
++static int open_disk(dev_t dev,int flags,__unused int kind,__unused struct proc *p) {
++ if(!initialized || minor(dev)>1) return ENXIO;
++ if((flags&FWRITE) && (minor(dev)!=1 || !zenfone_emmc_writable())) {
++  printf("EMMC: REJECT write-open minor=%u writable=%u\n",minor(dev),zenfone_emmc_writable()); return EROFS;
++ }
++ return 0;
++}
++static int close_disk(__unused dev_t dev,__unused int flags,__unused int kind,__unused struct proc *p) { return 0; }
++static uint64_t disk_count(dev_t dev) { return minor(dev)?user_count:capacity; }
++static void strategy(buf_t bp) {
++ int err=0; caddr_t va=NULL; uint32_t count=buf_count(bp); dev_t dev=buf_device(bp);
++ bool writing=!(buf_flags(bp)&B_READ);
++ buf_setresid(bp,count);
++ if(!initialized || minor(dev)>1) { err=ENXIO; goto done; }
++ if(buf_blkno(bp)<0 || (uint64_t)buf_blkno(bp)>disk_count(dev) || (count%512) || count/512>disk_count(dev)-(uint64_t)buf_blkno(bp)) { err=EINVAL; goto done; }
++ if(!count) goto done;
++ lck_mtx_lock(&zen_emmc_lock);
++ uint64_t lba=(minor(dev)?user_first:0)+(uint64_t)buf_blkno(bp);
++ if(writing && (minor(dev)!=1 || !zenfone_emmc_writable() || !userdata_range(lba,count/512))) {
++  err=EROFS; lck_mtx_unlock(&zen_emmc_lock); goto done;
++ }
++ if(buf_map(bp,&va)) { err=EIO; lck_mtx_unlock(&zen_emmc_lock); goto done; }
++ if(writing) {
++  for(uint32_t off=0;off<count;off+=512) {
++   err=write_sector(lba+off/512,(uint8_t *)va+off);
++   if(err) break; buf_setresid(bp,count-off-512);
++  }
++ } else {
++  for(uint32_t off=0;off<count;) {
++   uint32_t rem=(count-off)/512;
++   uint32_t chunk=rem>MAX_READ_BLOCKS?MAX_READ_BLOCKS:rem;
++   err=read_sectors(lba+off/512,chunk,(uint8_t *)va+off);
++   if(err) break;
++   off+=chunk*512;
++   buf_setresid(bp,count-off);
++  }
++ }
++ buf_unmap(bp); lck_mtx_unlock(&zen_emmc_lock);
++ done:
++ if(err) {
++  if(writing) printf("EMMC: REJECT/FAIL WRITE minor=%u block=%lld bytes=%u error=%d\n",minor(dev),(long long)buf_blkno(bp),count,err);
++  buf_seterror(bp,err);
++ }
++ buf_biodone(bp);
++}
++static int ioctl_disk(dev_t dev,u_long cmd,caddr_t data,__unused int flags,__unused struct proc *p) {
++ switch(cmd) {
++ case DKIOCSETBLOCKSIZE:
++  /* Fixed sector geometry: acknowledge only the existing size; no card I/O. */
++  if(*(uint32_t *)data==512) return 0;
++  printf("EMMC: REJECT block size=%u (fixed 512)\n",*(uint32_t *)data); return EINVAL;
++ case DKIOCGETBLOCKSIZE: case DKIOCGETPHYSICALBLOCKSIZE: *(uint32_t *)data=512; return 0;
++ case DKIOCGETBLOCKCOUNT: *(uint64_t *)data=disk_count(dev); return 0;
++ case DKIOCISWRITABLE: *(uint32_t *)data=(minor(dev)==1 && zenfone_emmc_writable()); return 0;
++ case DKIOCGETMAXBLOCKCOUNTREAD: *(uint64_t *)data=128; return 0;
++ case DKIOCGETMAXBLOCKCOUNTWRITE: *(uint64_t *)data=zenfone_emmc_writable()?128:0; return 0;
++ case DKIOCSYNCHRONIZE: case DKIOCSYNCHRONIZECACHE: return 0; /* no card flush */
++ default: printf("EMMC: REJECT unsupported ioctl=%lx minor=%u (no erase/trim/secure)\n",cmd,minor(dev)); return ENOTTY;
++ }
++}
++static int psize(dev_t dev) { return initialized?(int)MIN(disk_count(dev),INT_MAX):-1; }
++static int read_disk(dev_t dev,struct uio *uio,__unused int flags) { return physio(strategy,NULL,dev,B_READ,minphys,uio,512); }
++static int write_disk(dev_t dev,struct uio *uio,__unused int flags) { return physio(strategy,NULL,dev,B_WRITE,minphys,uio,512); }
++static const struct bdevsw bsw={.d_open=open_disk,.d_close=close_disk,.d_strategy=strategy,.d_ioctl=ioctl_disk,.d_dump=eno_dump,.d_psize=psize,.d_type=D_DISK};
++static const struct cdevsw csw={.d_open=open_disk,.d_close=close_disk,.d_read=read_disk,.d_write=write_disk,.d_ioctl=ioctl_disk,.d_stop=eno_stop,.d_reset=eno_reset,.d_select=eno_select,.d_mmap=eno_mmap,.d_strategy=eno_strat,.d_reserved_1=eno_getc,.d_reserved_2=eno_putc,.d_type=D_DISK};
++static int zen_init(void) {
++ if(initialized) return 0; if(failed) return EIO;
++ if(takeover() || gpt()) return EIO;
++ int bm=bdevsw_add(-1,&bsw); if(bm<0) return stop("BSD bdev registration");
++ int cm=cdevsw_add_with_bdev(-1,&csw,bm); if(cm<0) return stop("BSD cdev registration");
++ devfs_make_node(makedev(bm,0),DEVFS_BLOCK,UID_ROOT,GID_OPERATOR,0440,"zemmc0");
++ devfs_make_node(makedev(cm,0),DEVFS_CHAR,UID_ROOT,GID_OPERATOR,0440,"rzemmc0");
++ root_dev=makedev(bm,1);
++ devfs_make_node(root_dev,DEVFS_BLOCK,UID_ROOT,GID_OPERATOR,0640,"zemmcroot0");
++ devfs_make_node(makedev(cm,1),DEVFS_CHAR,UID_ROOT,GID_OPERATOR,0640,"rzemmcroot0");
++ initialized=true; printf("EMMC: disk zemmc0 and userdata zemmcroot0 exposed READ ONLY\n"); return 0;
++}
++#include "zenfone_bootlog.h"
++int zenfone_emmc_rootdev(dev_t *dev) {
++ int e=zen_init(); if(e) return e;
++ /* HFS volume header at partition byte1024, not a disk-sector-zero magic. */
++ if(user_count<3 || read_sector(user_first+2,sector)) return EIO;
++ uint32_t block_bytes=(uint32_t)sector[40]<<24|(uint32_t)sector[41]<<16|
++     (uint32_t)sector[42]<<8|sector[43];
++ uint32_t blocks=(uint32_t)sector[44]<<24|(uint32_t)sector[45]<<16|
++     (uint32_t)sector[46]<<8|sector[47];
++ printf("HFS: signature=%c%c block_size=%u total_blocks=%u\n",
++     sector[0],sector[1],block_bytes,blocks);
++ if(sector[0]!='H' || sector[1]!='X' || block_bytes!=4096 || blocks!=5242880)
++  return stop("HFSX header differs from audited 20GiB root");
++ if((uint64_t)block_bytes*blocks>user_count*512)
++  return stop("HFSX volume exceeds GPT userdata");
++ uint32_t rw=0,ro=0,probe=0;
++ PE_parse_boot_argn("emmc_rw",&rw,sizeof(rw));
++ PE_parse_boot_argn("rootro",&ro,sizeof(ro));
++ PE_parse_boot_argn("emmcprobe",&probe,sizeof(probe));
++ if(rw==1 && !ro && !probe && cache_enabled)
++  printf("EMMC: cache ON; writes DISABLED; reads and READ-ONLY root remain available\n");
++ writes_enabled=rw==1 && !ro && !probe && !cache_enabled;
++ printf("HFS: geometry matches; EMMC: writes %s, GPT userdata %llu+%llu ONLY\n",writes_enabled?"ENABLED":"DISABLED",user_first,user_count);
++ zen_log_start();
++ *dev=root_dev; return 0;
++}
++static void dump_sector(const char *label,uint64_t lba) {
++ if(read_sector(lba,sector)) return;
++ printf("EMMC: HEX %s LBA=%llu CRC32=%08x\n",label,lba,zen_crc32(sector,512));
++ for(unsigned i=0;i<512;i+=16) {
++  printf("%03x:",i); for(unsigned j=0;j<16;j++) printf(" %02x",sector[i+j]); printf("\n");
++ }
++}
++void zenfone_emmc_probe(void) {
++ printf("EMMC: PROBE: READ ONLY, Vince host/card init; no media or PMIC writes\n");
++ int channel=0;
++ int probe_error=zen_init();
++ if(probe_error) goto hold;
++ /* Give the user time to photograph the GPT before the full-sector dumps. */
++ (void)tsleep(&channel,PZERO,"zengpt",hz*20);
++ dump_sector("userdata first sector",user_first);
++ if(failed) goto hold;
++ (void)tsleep(&channel,PZERO,"zenuser",hz*20);
++ dump_sector("backup GPT known signature EFI PART",capacity-1);
++ if(failed) goto hold;
++ printf("EMMC: GPT and sector probe complete; no media writes\n");
++ hold:
++ printf("EMMC: HOLD %s - take photo; no retry\n",(failed || probe_error)?"ERROR":"DONE");
++ for(;;) (void)tsleep(&channel,PZERO,"zenhold",hz*60);
++}
++#endif
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -807,6 +807,23 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	}
+ 
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++	if (strcmp(rdBootVar, "zemmcroot0") == 0) {
++		extern int zenfone_emmc_rootdev(dev_t *dev);
++		extern void zenfone_touch_start(void);
++		OSSafeReleaseNULL(matching);
++		int error = zenfone_emmc_rootdev(root);
++		if (error) {
++			panic("IOFindBSDRoot: ASUS eMMC unavailable: %d", error);
++		}
++		zenfone_touch_start();
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d (userdata)\n",
++		    rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++#endif
+ #if !defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
+ 	/* GPIO keys: Exynos 7580 or, on HEROLTE, the Exynos 8890 ALIVE pins. */
+ 	a5xelte_keys_init();
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -881,6 +881,18 @@ bsd_init(void)
+ 		bsd_init_kprintf("vfs_mountroot\n");
+ 		if (0 == (err = vfs_mountroot())) {
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++			extern bool zenfone_emmc_writable(void);
++			bool readonly = (mountlist.tqh_first->mnt_flag & MNT_RDONLY) != 0;
++			if (!readonly && !zenfone_emmc_writable()) {
++				panic("HFS: root write policy mismatch");
++			}
++			printf("HFS: root mounted %s\n", readonly ? "READ-ONLY" : "READ-WRITE");
++#endif
+ 			break;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++		printf("HFS: root mount FAILED errno=%d; launchd not started\n", err);
++		panic("HFS: root mount failed; no retry");
++#endif
+ 		rootdevice[0] = '\0';
+ #if CONFIG_NETBOOT
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -1271,5 +1271,16 @@ vfs_mountroot(void)
+ 			}
+ 		}
+ #endif
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++		/* Driver honors emmc_rw=1 and rootro=1; never mount RW over a RO disk. */
++		extern bool zenfone_emmc_writable(void);
++		if (zenfone_emmc_writable()) {
++			mp->mnt_flag &= ~MNT_RDONLY;
++		} else {
++			mp->mnt_flag |= MNT_RDONLY;
++		}
++		printf("HFS: root candidate %s %s\n", vfsp->vfc_name,
++		    (mp->mnt_flag & MNT_RDONLY) ? "READ-ONLY" : "READ-WRITE userdata only");
++#endif
+ 
+ 		if (vfsp->vfc_mountroot) {

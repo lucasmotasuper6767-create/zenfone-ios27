@@ -1,0 +1,625 @@
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -259,7 +259,7 @@ a5xelte_send_self_ipi(void)
+ 	a5_gic_write32(a5_gicd_base, 0xf00, (2U << 24) | 1U);
+ }
+ 
+-#if defined(HEROLTE)
++#if defined(HEROLTE) || defined(ZENFONE_SIP1)
+ /* GIC CPU-interface bit of each logical CPU (banked ITARGETSR0). */
+ static uint8_t a5_gic_cpu_masks[SWEET_SMP_MAX_CPUS];
+ 
+@@ -295,7 +295,7 @@ pe_init_fiq(void)
+ 	if (!a5_gicd_base || !a5_gicc_base) {
+ 		panic("a5xelte: cannot map GICv2");
+ 	}
+-#if defined(HEROLTE)
++#if defined(HEROLTE) || defined(ZENFONE_SIP1)
+ 	unsigned int logical = ml_get_cpu_number_local();
+ 	uint8_t mask = a5_gic_read32(a5_gicd_base, 0x800) & 0xff;
+ 	if (logical >= SWEET_SMP_MAX_CPUS || mask == 0 || (mask & (mask - 1)) != 0) {
+@@ -305,11 +305,11 @@ pe_init_fiq(void)
+ #endif
+ 	/* INTID 27 is the virtual timer PPI; SGI 1 is the local self signal. */
+ 	a5_gic_write32(a5_gicd_base, 0x080,
+-	    a5_gic_read32(a5_gicd_base, 0x080) | (1U << 27) | (1U << 1));
++	    a5_gic_read32(a5_gicd_base, 0x080) | (1U << A5XELTE_VTIMER_INTID) | (1U << 1));
+ 	for (unsigned int i = 0; i < 32; i += 4) {
+ 		a5_gic_write32(a5_gicd_base, 0x400 + i, 0xa0a0a0a0U);
+ 	}
+-	a5_gic_write32(a5_gicd_base, 0x100, (1U << 27) | (1U << 1));
++	a5_gic_write32(a5_gicd_base, 0x100, (1U << A5XELTE_VTIMER_INTID) | (1U << 1));
+ 	a5_gic_write32(a5_gicc_base, 0x004, 0xff); /* GICC_PMR */
+ 	a5_gic_write32(a5_gicc_base, 0x008, 0);    /* GICC_BPR */
+ 	a5_gic_write32(a5_gicc_base, 0x000,
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -721,7 +721,26 @@ Lkernelcache_base_found:
+ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+ 
+-#if defined(A5XELTE)
++#if defined(ZENFONE_SIP1)
++	/* The high XNU window and splash share V=P L1 index 2. Install
++	 * only the splash leaves in the existing L2, preserving kernel RAM. */
++	MOV64	x10, (A5XELTE_FB_PA & ~0x1fffff)
++	and	x11, x10, #(ARM_TT_L1_INDEX_MASK)
++	lsr	x11, x11, #(ARM_TT_L1_SHIFT)
++	ldr	x12, [x1, x11, lsl #TTE_SHIFT]
++	and	x12, x12, #(ARM_TTE_TABLE_MASK)
++	and	x11, x10, #(ARM_TT_L2_INDEX_MASK)
++	lsr	x11, x11, #(ARM_TT_L2_SHIFT)
++	add	x12, x12, x11, lsl #TTE_SHIFT
++	MOV64	x11, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
++	orr	x11, x11, x10
++	mov	x13, #A5XELTE_FB_BLOCKS
++Lzen_fb_leaf:
++	str	x11, [x12], #(1 << TTE_SHIFT)
++	add	x11, x11, #0x200, lsl #12
++	subs	x13, x13, #1
++	b.ne	Lzen_fb_leaf
++#elif defined(A5XELTE)
+ 	/* A5XELTE_FB_BLOCKS 2 MiB blocks map the scanout buffer VA=PA.
+ 	 * Its L1 index differs from isolated XNU RAM, so this uses one extra
+ 	 * bootstrap L2 page. Mark it write-combined for DECON DMA visibility. */
+@@ -1109,7 +1128,12 @@ La5_draw_text:
+ 	MOV64	x4, A5XELTE_FB_PA
+ 	mov	x5, #A5XELTE_FB_STRIDE
+ 	madd	x4, x2, x5, x4
++#if defined(ZENFONE_SIP1)
++	add	x4, x4, x1, lsl #1
++	add	x4, x4, x1
++#else
+ 	add	x4, x4, x1, lsl #2
++#endif
+ La5_text_next_char:
+ 	ldrb	w6, [x0], #1
+ 	cbz	w6, La5_text_done
+@@ -1125,13 +1149,36 @@ La5_text_column:
+ 	b.eq	La5_text_skip_pixel
+ 	mov	x13, #(2*A5XELTE_FB_STRIDE)
+ 	madd	x12, x8, x13, x4
++#if defined(ZENFONE_SIP1)
++	add	x12, x12, x10, lsl #2
++	add	x12, x12, x10, lsl #1
++#else
+ 	add	x12, x12, x10, lsl #3
++#endif
+ 	mov	w14, #-1
++#if defined(ZENFONE_SIP1)
++	strb	w14, [x12, #0]
++	strb	w14, [x12, #1]
++	strb	w14, [x12, #2]
++	strb	w14, [x12, #3]
++	strb	w14, [x12, #4]
++	strb	w14, [x12, #5]
++#else
+ 	str	w14, [x12]
+ 	str	w14, [x12, #4]
++#endif
+ 	add	x12, x12, x5
++#if defined(ZENFONE_SIP1)
++	strb	w14, [x12, #0]
++	strb	w14, [x12, #1]
++	strb	w14, [x12, #2]
++	strb	w14, [x12, #3]
++	strb	w14, [x12, #4]
++	strb	w14, [x12, #5]
++#else
+ 	str	w14, [x12]
+ 	str	w14, [x12, #4]
++#endif
+ La5_text_skip_pixel:
+ 	add	x10, x10, #1
+ 	cmp	x10, #8
+@@ -1139,7 +1186,11 @@ La5_text_skip_pixel:
+ 	add	x8, x8, #1
+ 	cmp	x8, #16
+ 	b.ne	La5_text_row
++#if defined(ZENFONE_SIP1)
++	add	x4, x4, #48
++#else
+ 	add	x4, x4, #64
++#endif
+ 	b	La5_text_next_char
+ La5_text_done:
+ 	dsb	sy
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -716,6 +716,11 @@ extern unsigned char iso_font[256 * 16];
+ #define FBCON_SCALE     2
+ #define FBCON_FG        0xffffffffu
+ #define FBCON_BG        0xff000000u
++#if defined(ZENFONE_SIP1)
++#define FBCON_BYTES     3u
++#else
++#define FBCON_BYTES     4u
++#endif
+ 
+ static volatile uint32_t *fbcon_base;
+ static uint32_t fbcon_width, fbcon_height, fbcon_stride;
+@@ -725,9 +730,16 @@ static void
+ fbcon_clear_row(uint32_t row)
+ {
+ 	for (uint32_t y = row * 16 * FBCON_SCALE; y < (row + 1) * 16 * FBCON_SCALE; y++) {
++#if !defined(ZENFONE_SIP1)
+ 		volatile uint32_t *line = fbcon_base + y * (fbcon_stride / 4);
++#endif
+ 		for (uint32_t x = 0; x < fbcon_width; x++) {
++#if defined(ZENFONE_SIP1)
++			volatile uint8_t *p = (volatile uint8_t *)fbcon_base + y * fbcon_stride + x * 3;
++			p[0] = p[1] = p[2] = 0;
++#else
+ 			line[x] = FBCON_BG;
++#endif
+ 		}
+ 	}
+ }
+@@ -760,9 +772,17 @@ fbcon_transmit_ready(void)
+ 	return 1;
+ }
+ 
++#if defined(ZENFONE_SIP1)
++extern int sweet_console_muted;
++extern void zenfone_log_append(const char *, int);
++#endif
+ static void
+ fbcon_transmit_data(uint8_t c)
+ {
++#if defined(ZENFONE_SIP1)
++	zenfone_log_append((const char *)&c, 1);
++	if (sweet_console_muted && !panic_active()) return;
++#endif
+ 	if (c == '\r') {
+ 		fbcon_col = 0;
+ 		return;
+@@ -776,11 +796,20 @@ fbcon_transmit_data(uint8_t c)
+ 	uint32_t x0 = fbcon_col * 8 * FBCON_SCALE, y0 = fbcon_row * 16 * FBCON_SCALE;
+ 	for (uint32_t gy = 0; gy < 16; gy++) {
+ 		for (uint32_t sy = 0; sy < FBCON_SCALE; sy++) {
++#if !defined(ZENFONE_SIP1)
+ 			volatile uint32_t *line = fbcon_base + (y0 + gy * FBCON_SCALE + sy) * (fbcon_stride / 4) + x0;
++#endif
+ 			for (uint32_t gx = 0; gx < 8; gx++) {
+ 				uint32_t px = (glyph[gy] & (1u << gx)) ? FBCON_FG : FBCON_BG;
+ 				for (uint32_t sx = 0; sx < FBCON_SCALE; sx++) {
++#if defined(ZENFONE_SIP1)
++					volatile uint8_t *p = (volatile uint8_t *)fbcon_base +
++					    (y0 + gy * FBCON_SCALE + sy) * fbcon_stride +
++					    (x0 + gx * FBCON_SCALE + sx) * 3;
++					p[0] = p[1] = p[2] = (uint8_t)px;
++#else
+ 					line[gx * FBCON_SCALE + sx] = px;
++#endif
+ 				}
+ 			}
+ 		}
+@@ -788,6 +817,16 @@ fbcon_transmit_data(uint8_t c)
+ 	fbcon_col++;
+ }
+ 
++#if defined(ZENFONE_SIP1)
++uintptr_t zenfone_scanout(void);
++void zenfone_panic_putc(char c);
++uintptr_t zenfone_scanout(void) { return (uintptr_t)fbcon_base; }
++void zenfone_panic_putc(char c)
++{
++	if (fbcon_base && fbcon_rows && fbcon_cols) fbcon_transmit_data((uint8_t)c);
++}
++#endif
++
+ static unsigned int
+ fbcon_receive_ready(void)
+ {
+@@ -835,7 +874,7 @@ fbcon_probe(void)
+ 	if (SecureDTGetProperty(entry, "stride", (void const **)&val, &size) == kSuccess) {
+ 		fbcon_stride = *val;
+ 	}
+-	if (!fbcon_width || !fbcon_height || fbcon_stride < fbcon_width * 4) {
++	if (!fbcon_width || !fbcon_height || fbcon_stride < fbcon_width * FBCON_BYTES) {
+ 		return;
+ 	}
+ 	sweet_early_mark(17, "fbcon config read; mapping");
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -306,10 +306,12 @@ _cnputs(char *c, int size, bool poll)
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	a5xelte_log_append(c, size);
+ #endif
+ #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
++#if !defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
+ 	if (sweet_console_muted && !panic_active()) {
+ 		return;
+ 	}
++#endif /* ASUS captures/mutes at the framebuffer, including direct prints. */
+ #endif
+ 
+ 	if (disableConsoleOutput) {
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1047,7 +1047,11 @@ ml_parse_cpu_topology(void)
+ 		 * on the value provided by EDT. Instead, use the MPIDR value to see if we have
+ 		 * seen this exact cluster before. If so, then reuse that cluster ID for this CPU.
+ 		 */
+-#if HAS_CLUSTER
++#if defined(ZENFONE_SIP1)
++		/* Non-Edge Clutch requires pset0 only. Physical affinity and L2
++		 * groups remain distinct; this ID selects the scheduler group. */
++		uint32_t phys_cluster_id = 0;
++#elif HAS_CLUSTER
+ 		uint32_t phys_cluster_id = MPIDR_CLUSTER_ID(cpu->phys_id);
+ #else
+ 		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
+@@ -1087,7 +1091,11 @@ ml_parse_cpu_topology(void)
+ 		}
+ #endif
+ 
+-#if defined(SWEET)
++#if defined(ZENFONE_SIP1)
++		/* MSM8953: Aff1 is the physical cluster; Aff0 is the core. */
++		cpu->die_cluster_id = MPIDR_CLUSTER_ID(cpu->phys_id);
++		cpu->cluster_core_id = MPIDR_CPU_ID(cpu->phys_id);
++#elif defined(SWEET)
+ 		/* Aff1 encodes the core on SM7150, not an Apple cluster ID. */
+ 		cpu->die_cluster_id = (int)ml_readprop(child, "die-cluster-id", 0);
+ 		cpu->cluster_core_id = (int)ml_readprop(child, "cluster-core-id", cpu->phys_id >> 8);
+diff --git a/osfmk/arm64/sweet_early.c b/osfmk/arm64/sweet_early.c
+--- a/osfmk/arm64/sweet_early.c
++++ b/osfmk/arm64/sweet_early.c
+@@ -16,9 +16,15 @@
+  * TTBR1 (a5xelte_early_map_final) and sweet_early_relocate moves the console there before TTBR0 goes, so the
+  * marks inside arm_vm_init and any panic before serial_init stay on screen.
+  */
++#if defined(ZENFONE_SIP1)
++static volatile uint8_t *a5_fb = (volatile uint8_t *)(uintptr_t)A5XELTE_FB_PA;
++#define A5_FB a5_fb
++#define A5_STRIDE A5XELTE_FB_STRIDE
++#else
+ static volatile uint32_t *a5_fb = (volatile uint32_t *)(uintptr_t)A5XELTE_FB_PA;
+ #define A5_FB a5_fb
+ #define A5_STRIDE (A5XELTE_FB_STRIDE / 4u)
++#endif
+ #define A5_SCALE ((unsigned int)A5XELTE_FB_TEXT_SCALE)
+ #define A5_ROW_HEIGHT (16u * A5_SCALE)
+ #define A5_COL_WIDTH (8u * A5_SCALE)
+@@ -30,9 +36,13 @@
+ a5_clear_row(void)
+ {
+ 	for (unsigned int y = 0; y < A5_ROW_HEIGHT; y++) {
+-		volatile uint32_t *line = A5_FB + (a5_row * A5_ROW_HEIGHT + y) * A5_STRIDE;
++		__typeof__(A5_FB) line = A5_FB + (a5_row * A5_ROW_HEIGHT + y) * A5_STRIDE;
+ 		for (unsigned int x = 0; x < A5_STRIDE; x++) {
++#if defined(ZENFONE_SIP1)
++			line[x] = 0;
++#else
+ 			line[x] = 0xff000000u;
++#endif
+ 		}
+ 	}
+ }
+@@ -58,13 +68,22 @@
+ 	const unsigned char *glyph = iso_font + (unsigned char)c * 16;
+ 	for (unsigned int gy = 0; gy < 16; gy++) {
+ 		for (unsigned int sy = 0; sy < A5_SCALE; sy++) {
+-			volatile uint32_t *line = A5_FB +
++			__typeof__(A5_FB) line = A5_FB +
+ 			    (a5_row * A5_ROW_HEIGHT + gy * A5_SCALE + sy) * A5_STRIDE +
+-			    a5_col * A5_COL_WIDTH;
++			    a5_col * A5_COL_WIDTH
++#if defined(ZENFONE_SIP1)
++			    * 3
++#endif
++			    ;
+ 			for (unsigned int gx = 0; gx < 8; gx++) {
+ 				uint32_t pixel = (glyph[gy] & (1u << gx)) ? 0xffffffffu : 0xff000000u;
+ 				for (unsigned int sx = 0; sx < A5_SCALE; sx++) {
++#if defined(ZENFONE_SIP1)
++					unsigned int off = (gx * A5_SCALE + sx) * 3;
++					line[off] = line[off + 1] = line[off + 2] = (uint8_t)pixel;
++#else
+ 					line[gx * A5_SCALE + sx] = pixel;
++#endif
+ 				}
+ 			}
+ 		}
+@@ -100,6 +119,21 @@
+ void
+ sweet_early_panic(const char *fmt, va_list *args)
+ {
++#if defined(ZENFONE_SIP1)
++	extern uintptr_t zenfone_scanout(void);
++	extern void zenfone_panic_putc(char);
++	if (!a5_active && zenfone_scanout()) {
++		__asm__ volatile("msr daifset, #0xf" ::: "memory");
++		const char *label = "\nPANIC: ";
++		while (*label) zenfone_panic_putc(*label++);
++		va_list late_args;
++		va_copy(late_args, *args);
++		_doprnt(fmt, &late_args, zenfone_panic_putc, 16);
++		va_end(late_args);
++		__asm__ volatile("dsb sy" ::: "memory");
++		for (;;) __asm__ volatile("wfe");
++	}
++#endif
+ 	if (!a5_active || a5_panicking) {
+ 		return;
+ 	}
+@@ -124,7 +158,11 @@
+ 		a5_active = 0;
+ 		return;
+ 	}
++#if defined(ZENFONE_SIP1)
++	a5_fb = (volatile uint8_t *)(uintptr_t)base;
++#else
+ 	a5_fb = (volatile uint32_t *)(uintptr_t)base;
++#endif
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	sweet_early_mark(9, "kernel framebuffer VA live");
+ }
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -31,7 +31,17 @@
+ extern "C" void a5xelte_send_self_ipi(void);
+ extern "C" void a5xelte_send_ipi(unsigned int logical);
+ #define CPU_PORT_NAME "A5XELTE"
++#if defined(ZENFONE_SIP1)
++static uint32_t sweet_boot_mpidr(void)
++{
++	uint64_t mpidr;
++	__asm__ volatile("mrs %0, MPIDR_EL1" : "=r"(mpidr));
++	return (uint32_t)mpidr & (MPIDR_AFF1_MASK | MPIDR_AFF0_MASK);
++}
+ #else
++static uint32_t sweet_boot_mpidr(void) { return A5XELTE_BOOT_MPIDR; }
++#endif
++#else
+ #define CPU_PORT_NAME "SWEET"
+ #endif
+ 
+@@ -60,9 +70,9 @@
+ 	OSDeclareDefaultStructors(SweetCPU);
+ 	const OSSymbol *cpuName = NULL;
+ 	uint32_t initialized = 0; /* release/acquire publication after initCPU sends SGI */
+-#if defined(HEROLTE)
++#if defined(HEROLTE) || defined(ZENFONE_SIP1)
+ 	/* Read by this CPU in initCPU, before it publishes initialized. */
+-	uint64_t initVct = 0, initPct = 0, initCtr = 0, initMidr = 0;
++	uint64_t initVct = 0, initPct = 0, initCtr = 0, initMidr = 0, initCoherency = 0;
+ #endif
+ 
+ public:
+@@ -225,9 +235,9 @@
+ 	/* Both current ADTs describe CPU0 as the boot CPU. */
+ #if defined(A5XELTE)
+ 	if (topology->boot_cpu->cpu_id != 0 ||
+-	    topology->boot_cpu->phys_id != A5XELTE_BOOT_MPIDR) {
++	    topology->boot_cpu->phys_id != sweet_boot_mpidr()) {
+ 		panic(CPU_PORT_NAME " CPU: expected boot MPIDR 0x%x and logical CPU 0",
+-		    A5XELTE_BOOT_MPIDR);
++		    sweet_boot_mpidr());
+ #else
+ 	if (topology->boot_cpu->cpu_id != 0 || topology->boot_cpu->phys_id != 0) {
+ 		panic(CPU_PORT_NAME " CPU: expected boot MPIDR 0 and logical CPU 0");
+@@ -323,7 +333,7 @@
+ 	kprintf(CPU_PORT_NAME " CPU: cpu=%u entered initCPU mpidr=0x%llx EL%llu IRQs=%u\n",
+ 	    getCPUNumber(), __builtin_arm_rsr64("MPIDR_EL1") & 0xffffULL,
+ 	    __builtin_arm_rsr64("CurrentEL") >> 2, ml_get_interrupts_enabled());
+-#if defined(HEROLTE)
++#if defined(HEROLTE) || defined(ZENFONE_SIP1)
+ 	initMidr = __builtin_arm_rsr64("MIDR_EL1");
+ 	initCtr = __builtin_arm_rsr64("CTR_EL0");
+ 	__builtin_arm_isb(ISB_SY);
+@@ -336,7 +346,7 @@
+ void
+ SweetCPU::signalCPU(IOCPU *target)
+ {
+-#if defined(HEROLTE)
++#if defined(HEROLTE) || defined(ZENFONE_SIP1)
+ 	if (target == this) {
+ 		a5xelte_send_self_ipi();
+ 	} else {
+@@ -375,7 +385,7 @@
+ 	const ml_topology_cpu_t *cpu = &ml_get_topology_info()->cpus[getCPUNumber()];
+ 	/* cpu_start() passes NULL,NULL: x20/x21 are set by LowResetVectorBase. */
+ #if defined(A5XELTE)
+-	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == A5XELTE_BOOT_MPIDR ||
++	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == sweet_boot_mpidr() ||
+ #else
+ 	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == 0 ||
+ #endif
+diff --git a/iokit/Kernel/arm/ZenBlit.h b/iokit/Kernel/arm/ZenBlit.h
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/ZenBlit.h
+@@ -0,0 +1,56 @@
++/* BGR888 scanout from BGRA8888, little-endian A53. Aligned 32-bit/64-bit stores only.
++ * 4 pixels: 3 writes instead of 12 byte writes. No vector/unaligned MMIO. */
++static void zen_bgr_row(const uint8_t *in, volatile uint8_t *out, unsigned pixels)
++{
++    while (pixels && ((uintptr_t)out & 3u)) {
++        out[0]=in[0]; out[1]=in[1]; out[2]=in[2];
++        out+=3; in+=4; pixels--;
++    }
++    if (((uintptr_t)in & 3u) == 0) {
++        if (pixels >= 4 && ((uintptr_t)out & 7u)) {
++            const uint32_t *s = (const uint32_t *)in;
++            uint32_t p0 = s[0], p1 = s[1], p2 = s[2], p3 = s[3];
++            volatile uint32_t *dst = (volatile uint32_t *)out;
++            dst[0] = (p0 & 0x00ffffffu) | (p1 << 24);
++            dst[1] = ((p1 >> 8) & 0x0000ffffu) | (p2 << 16);
++            dst[2] = ((p2 >> 16) & 0x000000ffu) | ((p3 & 0x00ffffffu) << 8);
++            in += 16; out += 12; pixels -= 4;
++        }
++        while (pixels >= 8) {
++            __builtin_prefetch(in + 256, 0, 0);
++            const uint32_t *s = (const uint32_t *)in;
++            uint32_t p0 = s[0], p1 = s[1], p2 = s[2], p3 = s[3];
++            uint32_t p4 = s[4], p5 = s[5], p6 = s[6], p7 = s[7];
++            uint32_t a0 = (p0 & 0x00ffffffu) | (p1 << 24);
++            uint32_t a1 = ((p1 >> 8) & 0x0000ffffu) | (p2 << 16);
++            uint32_t a2 = ((p2 >> 16) & 0x000000ffu) | ((p3 & 0x00ffffffu) << 8);
++            uint32_t a3 = (p4 & 0x00ffffffu) | (p5 << 24);
++            uint32_t a4 = ((p5 >> 8) & 0x0000ffffu) | (p6 << 16);
++            uint32_t a5 = ((p6 >> 16) & 0x000000ffu) | ((p7 & 0x00ffffffu) << 8);
++            volatile uint64_t *dst = (volatile uint64_t *)out;
++            dst[0] = (uint64_t)a0 | ((uint64_t)a1 << 32);
++            dst[1] = (uint64_t)a2 | ((uint64_t)a3 << 32);
++            dst[2] = (uint64_t)a4 | ((uint64_t)a5 << 32);
++            in += 32; out += 24; pixels -= 8;
++        }
++        while (pixels >= 4) {
++            const uint32_t *s = (const uint32_t *)in;
++            uint32_t p0 = s[0], p1 = s[1], p2 = s[2], p3 = s[3];
++            volatile uint32_t *dst = (volatile uint32_t *)out;
++            dst[0] = (p0 & 0x00ffffffu) | (p1 << 24);
++            dst[1] = ((p1 >> 8) & 0x0000ffffu) | (p2 << 16);
++            dst[2] = ((p2 >> 16) & 0x000000ffu) | ((p3 & 0x00ffffffu) << 8);
++            in += 16; out += 12; pixels -= 4;
++        }
++    } else {
++        while (pixels >= 4) {
++            uint32_t a=(uint32_t)in[0]|((uint32_t)in[1]<<8)|((uint32_t)in[2]<<16)|((uint32_t)in[4]<<24);
++            uint32_t b=(uint32_t)in[5]|((uint32_t)in[6]<<8)|((uint32_t)in[8]<<16)|((uint32_t)in[9]<<24);
++            uint32_t c=(uint32_t)in[10]|((uint32_t)in[12]<<8)|((uint32_t)in[13]<<16)|((uint32_t)in[14]<<24);
++            volatile uint32_t *dst=(volatile uint32_t *)out;
++            dst[0]=a; dst[1]=b; dst[2]=c;
++            in+=16; out+=12; pixels-=4;
++        }
++    }
++    while (pixels--) {out[0]=in[0];out[1]=in[1];out[2]=in[2];out+=3;in+=4;}
++}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -36,6 +36,7 @@
+  */
+ #include "SweetSurface.h"
+ 
++extern "C" uintptr_t zenfone_scanout(void);
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #if defined(ARM64_BOARD_CONFIG_A5XELTE)
+ extern "C" uint64_t a5xelte_power_pressed_at;   /* bsd/dev/a5xelte_keys.c */
+@@ -114,6 +115,12 @@
+  */
+ #define SWEET_FB_LOGICAL_W              1125
+ #define SWEET_FB_LOGICAL_H              2436
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++#include "ZenBlit.h"
++#define PANEL_BYTES_PER_PIXEL 3
++#else
++#define PANEL_BYTES_PER_PIXEL 4
++#endif
+ #define SWEET_FB_FORMAT_BGRA            0x42475241
+ 
+ class IOMobileFramebuffer : public IOService {
+@@ -232,7 +239,7 @@
+ 	fHeight = (uint32_t)video.v_height;
+ 	fRowBytes = (uint32_t)video.v_rowBytes;
+ #endif
+-	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || fRowBytes < fWidth * 4) {
++	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || fRowBytes < fWidth * PANEL_BYTES_PER_PIXEL) {
+ 		IOLog("SWEET FB: no boot framebuffer\n");
+ 		return false;
+ 	}
+@@ -294,10 +301,18 @@
+ 		fPixels = panel != NULL ? panel->kernelAddress() : 0;
+ 	} else
+ #endif
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
+ 	{
++		/* User mappings expose BGRA memory only. RGB888 scanout is kernel-owned. */
++		fSurface = sweet_surface_create_physical(0, fWidth, fHeight, fWidth * 4, SWEET_FB_FORMAT_BGRA);
++		fPixels = fSurface ? zenfone_scanout() : 0;
++	}
++#else
++	{
+ 		fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 		fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+ 	}
++#endif
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
+@@ -544,10 +559,19 @@
+ #endif
+ 		if (step <= 6) {
+ 			for (uint32_t y = 0; y < fb->fHeight; y++) {
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++				volatile uint8_t *row = (volatile uint8_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
++				if (step < 6) {
++					for (uint32_t x = 0; x < fb->fWidth * 3; x++) row[x] >>= 1;
++				} else {
++					memset((void *)row, 0, fb->fWidth * 3);
++				}
++#else
+ 				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
+ 				for (uint32_t x = 0; x < fb->fWidth; x++) {
+ 					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
+ 				}
++#endif
+ 			}
+ 		}
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+@@ -896,7 +920,11 @@
+ 			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
+ 			    get32(a, 12), dx, dy, w, h);
+ 		}
+-		if (s == NULL || (s == fSurface && !fScaled)) {
++		if (s == NULL
++#if !defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++		    || (s == fSurface && !fScaled)
++#endif
++		    ) {
+ 			OSSafeReleaseNULL(s);
+ 			continue;
+ 		}
+@@ -971,9 +999,15 @@
+ 			}
+ #else
+ 			for (int32_t y = 0; y < h; y++) {
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++				const uint8_t *in = (const uint8_t *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4);
++				volatile uint8_t *out = (volatile uint8_t *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 3);
++				zen_bgr_row(in, out, (unsigned)w);
++#else
+ 				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
++#endif
+ 			}
+ #endif
+ 		}
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -631,8 +631,22 @@
+ 	s->elementWidth = s->elementHeight = 1;
+ 	s->pixelFormat = pixelFormat;
+ 	s->allocSize = (uint32_t)round_page(bytesPerRow * height);
+-	s->memory = IOMemoryDescriptor::withPhysicalAddress(phys, s->allocSize, kIODirectionInOut);
+-	s->mapCache = kIOMapWriteCombineCache;
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++	if (phys == 0) {
++		IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++		    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++		if (mem != NULL) {
++			bzero(mem->getBytesNoCopy(), s->allocSize);
++			OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
++		}
++		s->memory = mem;
++		s->mapCache = kIOMapDefaultCache;
++	} else
++#endif
++	{
++		s->memory = IOMemoryDescriptor::withPhysicalAddress(phys, s->allocSize, kIODirectionInOut);
++		s->mapCache = kIOMapWriteCombineCache;
++	}
+ 	if (s->memory == NULL || !sweet_surface_publish(s)) {
+ 		s->release();
+ 		return NULL;
