@@ -10,7 +10,7 @@ def setp(n,k,v):
 def child(n,k):return next(c for c in n.children if c.prop('name')==mkadt.cstr(k))
 def build(seed,product_adt=mkadt.D22AP_ADT,cpus_count=1,ios26=False):
  assert cpus_count in (1,2,4,8)
- mkadt.PHYS_BASE=0x92000000;mkadt.MEM_SIZE=0x60000000
+ mkadt.PHYS_BASE=0x92000000;mkadt.MEM_SIZE=0x40000000 if ios26 else 0x60000000
  root=mkadt.build(seed=seed,qemu=True,product_adt=product_adt)
  if ios26:
   setp(root,'compatible',b'N104AP\0iPhone12,1\0asus,a001d\0qcom,sdm450\0AppleARM\0')
@@ -19,12 +19,19 @@ def build(seed,product_adt=mkadt.D22AP_ADT,cpus_count=1,ios26=False):
  else:
   setp(root,'compatible',b'D22AP\0iPhone10,3\0asus,a001d\0qcom,sdm450\0AppleARM\0')
  chosen=child(root,'chosen')
- setp(chosen,'dram-size',mkadt.u64(0x5ff00000))
- setp(chosen,'embedded-panic-log-size',mkadt.u32(0x100000))
+ if ios26:
+  setp(chosen,'random-seed',seed*4)
+ if ios26:
+  setp(chosen,'dram-size',mkadt.u64(0x40000000))
+  chosen.props=[(a,b,c) for a,b,c in chosen.props if a!='embedded-panic-log-size']
+ else:
+  setp(chosen,'dram-size',mkadt.u64(0x5ff00000))
+  setp(chosen,'embedded-panic-log-size',mkadt.u32(0x100000))
  for name,last in (('wifi0',1),('bluetooth0',2),('ethernet0',3)):
   setp(chosen,f'mac-address-{name}',bytes((0x02,0x5a,0x45,0x4e,0x46,last)))
  setp(child(root,'product'),'artwork-display-gamut',b'sRGB\0')
- root.children.append(mkadt.node('pram',[('reg',mkadt.u64(0xf1f00000,0x100000))]))
+ if not ios26:
+  root.children.append(mkadt.node('pram',[('reg',mkadt.u64(0xf1f00000,0x100000))]))
  for k in ['firmware-version','system-firmware-version']:setp(chosen,k,b'a001d-xnu-ios26\0' if ios26 else b'a001d-xnu-0002\0')
  cpus=child(root,'cpus');cpu=cpus.children[0];cpus.children=[cpu]
  setp(cpu,'compatible',b'arm,cortex-a53\0ARM,v8\0');setp(cpu,'reg',mkadt.u32(0xffffffff)) # Required runtime fixup by shim

@@ -1,0 +1,54 @@
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -107,7 +107,15 @@
+ 	if (*(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id) {
+ 		return false;
+ 	}
+-#if defined(HEROLTE)
++#if defined(ZENFONE_SIP1)
++	/* Boot cluster first, then the other four Cortex-A53 cores (Aff1 0 or 1). */
++	uint32_t boot_id = sweet_boot_mpidr();
++	if (cpu->phys_id != (boot_id ^ ((cpu->cpu_id & 3U) | ((cpu->cpu_id >> 2) << 8))) ||
++	    topology->num_cpus > SWEET_SMP_MAX_CPUS || (boot_id & ~0x103U) != 0) {
++		panic("ZEN CPU: invalid two-cluster topology cpu=%u mpidr=0x%x count=%u",
++		    cpu->cpu_id, cpu->phys_id, topology->num_cpus);
++	}
++#elif defined(HEROLTE)
+ 	/* Logical 0..3 = A53 MPIDR 0x100..0x103 (boot cluster), 4..7 = Mongoose
+ 	 * MPIDR 0x0..0x3, the order of the ADT /cpus nodes (mkadt_herolte.py). */
+ 	uint32_t expected_mpidr = cpu->cpu_id < 4 ? A5XELTE_BOOT_MPIDR + cpu->cpu_id :
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -395,6 +395,10 @@
+ 		/*
+ 		 * Select the advertised kernel page size.
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
++		/* Keep this 4 KiB port's VM geometry independent of installed RAM. */
++		PAGE_SHIFT_CONST = ARM_PGSHIFT;
++#else
+ 		if (args->memSize > 1ULL * 1024 * 1024 * 1024) {
+ 			/*
+ 			 * arm64 device with > 1GB of RAM:
+@@ -409,6 +413,7 @@
+ 			 */
+ 			PAGE_SHIFT_CONST = ARM_PGSHIFT;
+ 		}
++#endif
+ 
+ 		/* 32-bit apps always see 16KB page size */
+ 		page_shift_user32 = PAGE_MAX_SHIFT;
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -5130,7 +5130,7 @@ memorystatus_on_ledger_footprint_exceeded(boolean_t warning, boolean_t memlimit_
+ 
+ 	proc_t p = current_proc();
+ 
+-#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) || defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
+ 	/*
+ 	 * HEROLTE (9202): per-process limits never kill. Without TPRO every process gets private copies of the dyld cache
+ 	 * pages dyld writes (the writable shared region, Bergamota 1004; "triggered unnest of ... DYLD shared region" for
