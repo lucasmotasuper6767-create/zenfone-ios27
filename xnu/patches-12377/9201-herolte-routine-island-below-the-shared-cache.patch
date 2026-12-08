@@ -6,7 +6,7 @@ index 64d187a..52df13e 100644
  	return error;
  }
  
-+#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) || defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
 +/*
 + * HEROLTE (9201): the routine island of the dyld cache (osfmk/vm/vm_shared_region.c herolte_island_map), read into
 + * kernel memory here, where vnodes are at hand; vm_shared_region_map_file() maps it and frees the buffer.
@@ -59,7 +59,7 @@ index 64d187a..52df13e 100644
  		return error;
  	}
  
-+#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) || defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
 +	herolte_island_load();
 +#endif
  	/* map the file(s) into that shared region's submap */
@@ -73,7 +73,7 @@ index 013b2ec..67e281b 100644
   * or if they were already established identically by another process.
   */
  __attribute__((noinline))
-+#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) || defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
 +/*
 + * HEROLTE (9201): the routine island below the shared cache. The S7's ARMv8.0 cores have no LSE atomics and no FP16
 + * arithmetic; tools/ios18/v80strip_cache.py turns such words of the dyld cache into branches to routines in the
@@ -149,7 +149,7 @@ index 013b2ec..67e281b 100644
  	struct _sr_file_mappings *srfmp;
  	vm_map_switch_context_t switch_ctx;
  	bool                    map_switched = false;
-+#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) || defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
 +	void                    *island_buf = herolte_island_buf;
 +	vm_size_t               island_size = herolte_island_size;
 +
@@ -163,7 +163,7 @@ index 013b2ec..67e281b 100644
  		goto done;
  	}
  	assert(vmsr_num_slides == mappings_to_slide_cnt);
-+#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) || defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
 +	if (island_buf != NULL) {
 +		herolte_island_map(shared_region, sr_map, island_buf, island_size, &sfm_min_address);
 +	}
@@ -175,7 +175,7 @@ index 013b2ec..67e281b 100644
  	vm_shared_region_unlock();
  
  done:
-+#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) || defined(ARM64_BOARD_CONFIG_ZENFONE_SIP1)
 +	if (island_buf != NULL) {
 +		kfree_data(island_buf, island_size);
 +	}
